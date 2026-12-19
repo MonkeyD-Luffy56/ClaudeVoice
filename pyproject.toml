@@ -1,0 +1,32 @@
+[project]
+name = "claude-voice"
+version = "0.1.0"
+description = "Voice + hand-gesture PC assistant powered by Claude Code"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "faster-whisper>=1.2",
+    "sounddevice>=0.5",
+    "numpy>=2.0",
+    "edge-tts>=7.0",
+    "pynput>=1.8",
+    "mediapipe>=1.4",
+    "opencv-python>=5.0",
+    "winrt-runtime>=3.0",
+    "winrt-windows-media-ocr>=3.0",
+    "winrt-windows-graphics-imaging>=3.0",
+    "winrt-windows-storage-streams>=3.0",
+    "winrt-windows-foundation>=3.0",
+    "winrt-windows-foundation-collections>=3.0",
+    "winrt-windows-globalization>=3.0",
+    "cryptography>=43",
+    "qrcode>=8",
+    "winrt-windows-media-control>=4!10.0.28000.3231",
+    "soundcard>=0.4.4",
+]
+
+[project.optional-dependencies]
+# speech recognition on an NVIDIA graphics card (about 1.5 GB): uv sync --extra gpu
+gpu = [
+    "nvidia-cublas-cu12==12.4.5.8 ; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12==9.1.0.70 ; sys_platform == 'win32'",
+]

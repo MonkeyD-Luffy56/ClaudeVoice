@@ -1,0 +1,14 @@
+remote_token.txt
+certs/
+contacts.json
+activity.jsonl
+*.log
+.venv/
+settings.json
+__pycache__/
+*.pyc
+.tts-venv/
+memory.json
+memory.tmp
+.kokoro-venv/
+models/kokoro/

@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#14100d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Claude Voice">
+<title>Claude Voice</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot" id="dot"></span>CLAUDE<span class="slash">//</span>VOICE LINK</div>
+  <button class="icon" id="menuBtn" aria-label="Menu">⋯</button>
+</header>
+
+<section id="stage">
+  <div id="status">connecting…</div>
+  <div id="pcline"></div>
+</section>
+
+<section id="log" aria-live="polite"></section>
+
+<section id="confirm" hidden>
+  <div id="question"></div>
+  <div class="row"><button id="yes" class="yes">Yes, do it</button><button id="no" class="no">No</button></div>
+</section>
+
+<section id="chips">
+  <button data-say="What's on my screen?">What's on my PC screen?</button>
+  <button data-say="Pause the music">⏯ Music</button>
+  <button data-say="Volume up">🔊 Up</button>
+  <button data-say="Volume down">🔉 Down</button>
+  <button data-say="Lock my PC">🔒 Lock PC</button>
+  <button data-say="What did I do today?">Today</button>
+</section>
+
+<footer>
+  <form id="form" autocomplete="off">
+    <input id="text" placeholder="Type or dictate a request…" enterkeyhint="send">
+    <button id="send" type="submit" aria-label="Send">➤</button>
+  </form>
+  <button id="mic" aria-label="Hold to talk"><span class="ring"></span><span class="glyph">●</span></button>
+</footer>
+
+<div id="sheet" hidden>
+  <div class="panel">
+    <label><input type="checkbox" id="speak" checked> Speak replies on this phone</label>
+    <label><input type="checkbox" id="tilt"> Tilt the phone to move the mascot</label>
+    <button id="viewScreen">View PC screen</button>
+    <button id="reset">New conversation</button>
+    <button id="unpair" class="danger">Forget this PC</button>
+    <img id="shot" alt="PC screen" hidden>
+    <button id="closeSheet">Close</button>
+  </div>
+</div>
+
+<div id="pair" hidden>
+  <div class="panel">
+    <h2>Log in to your PC</h2>
+    <p>On the PC, right-click the Claude mascot → <b>Connect phone…</b> and type the 6-digit code it shows.</p>
+    <form id="pairForm" autocomplete="off">
+      <input id="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000" aria-label="Login code">
+      <button type="submit">Log in</button>
+    </form>
+    <div id="pairMsg"></div>
+  </div>
+</div>
+<canvas id="mascot" aria-hidden="true"></canvas>
+<div id="mascotHit" aria-label="Claude mascot"></div>
+<script src="app.js"></script>
+</body>
+</html>
