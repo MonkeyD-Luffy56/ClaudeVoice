@@ -322,7 +322,11 @@ class Curiosity:
         return max(live, key=self.pull)["subject"] if live else ""
 
     def told(self, item: dict) -> None:
-        self._told = self._raised = (time.monotonic(), item)
+        """It just brought something up. Only its own questions count as "raised" (recall reads their "question"); a share
+        from its own time is a {"text": ...} note, kept only so a "not now" can put it away."""
+        self._told = (time.monotonic(), item)
+        if isinstance(item, dict) and isinstance(item.get("question"), str):
+            self._raised = self._told
 
     def rethink(self, spec) -> str:
         """A conversation moved its thinking on one of its questions (the reply's "rethink"). Kept with the question, so the next
@@ -387,6 +391,8 @@ class Curiosity:
         """(question, what it knows) when you're talking about something it has looked into; ("", "") otherwise."""
         said = words(text)
         raised = getattr(self, "_raised", ())
+        if raised and (not isinstance(raised[1], dict) or not isinstance(raised[1].get("question"), str)):
+            raised = self._raised = ()  # not one of its questions: nothing to recall
         if raised and time.monotonic() - raised[0] < 600 and raised[1]["question"] not in skip and raised[1] in self.items:
             self._raised = ()
             return raised[1]["question"], "You just brought this up yourself. " + self._known(raised[1])

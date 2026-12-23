@@ -335,6 +335,9 @@ class Assistant:
                         self._say("Use Quit in my menu to close me. Otherwise I'll stay put.")
                     else:
                         self.handle(text)
+                except Exception:  # one bad message mustn't leave the chat silent
+                    log.exception("Answering a typed message failed")
+                    self.chat.add("her", "Something broke while I was answering that. Try again; the details are in the log.")
                 finally:
                     self._channel, self._written = None, False
                 if aloud and channel.said:
@@ -1092,7 +1095,11 @@ class Assistant:
             if overheard:
                 log.info("Overheard: %s", text)
                 with self._busy:
-                    spoke = self.handle(command, overheard=True)
+                    try:
+                        spoke = self.handle(command, overheard=True)
+                    except Exception:
+                        log.exception("Answering something overheard failed")
+                        spoke = False
                 if spoke:
                     self.follow_until = time.monotonic() + config.FOLLOW_UP_SECONDS
                 self.events("idle")
@@ -1112,7 +1119,11 @@ class Assistant:
                 self.events("quit")
                 return
             with self._busy:
-                self.handle(command)
+                try:
+                    self.handle(command)
+                except Exception:  # one bad request mustn't stop her listening until a restart
+                    log.exception("Answering failed")
+                    self.speaker.say("Sorry, something broke there. Try again.")
             self.follow_until = time.monotonic() + config.FOLLOW_UP_SECONDS
             self.events("idle")
 

@@ -150,3 +150,14 @@ def test_choosing_is_quick(tmp):
     t = time.perf_counter()
     c.pick()
     assert time.perf_counter() - t < 0.1
+
+
+def test_a_share_brought_up_does_not_break_the_next_message(tmp):
+    """She shared a note from her own time ({"text": ...}, not a question); the next thing said used to crash recall()."""
+    c = Curiosity(tmp / "c.json")
+    c.told({"at": "2026-12-23T10:26", "text": "A horse was a cow and a half.", "weight": 1.0})
+    assert c.recall("what did you say about horses and cows") == ("", "")
+    assert c.heard("not now") == ("later", {"at": "2026-12-23T10:26", "text": "A horse was a cow and a half.", "weight": 1.0})
+    it = c.add({"question": "Why do old units mix animals and cows?", "subject": "units"}, "own time")
+    c.told(it)
+    assert c.recall("anything at all")[0] == it["question"]  # its own question still counts as just raised
