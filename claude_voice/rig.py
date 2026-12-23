@@ -54,13 +54,15 @@ _ARM = {
 _EYES = {
     "open": ((0, 0, 1, 2), (0, 0, 1, 2)), "wide": ((-1, 0, 2, 2), (0, 0, 2, 2)),
     "sparkle": ((-1, 0, 2, 2), (0, 0, 2, 2)), "closed": ((-1, 1.1, 2, .8), (0, 1.1, 2, .8)),
-    "half": ((0, 1, 1, 1), (0, 1, 1, 1)), "wink": ((0, 0, 1, 2), (0, 1.1, 2, .8)),
+    "half": ((0, 1, 1, 1), (0, 1, 1, 1)), "squint": ((-1, .55, 2, 1), (0, .55, 2, 1)),
+    "skeptic": ((-1, -.3, 2, 2.3), (0, .7, 2, 1)), "wink": ((0, 0, 1, 2), (0, 1.1, 2, .8)),
 }
 # eyes drawn from several blocks
 _EYE_ART = {
     "happy": [((-1, 1), (0, 0), (1, 1))] * 2,
     "sad": [((0, 0), (0, 1), (-1, 1), (1, -1)), ((0, 0), (0, 1), (1, 1), (-1, -1))],
     "angry": [((-1, -1), (0, 0), (0, 1)), ((1, -1), (0, 0), (0, 1))],
+    "laugh": [((-1, 0), (0, 1), (-1, 2)), ((1, 0), (0, 1), (1, 2))],
     "x": [((-1, 0), (1, 0), (0, 1), (-1, 2), (1, 2))] * 2,
 }
 _MOUTH_ART = {
@@ -69,7 +71,7 @@ _MOUTH_ART = {
     "wobble": ((-1, 0), (0, -1), (1, 0), (2, -1)),
 }
 _LEG_X = (5, 7, 10, 12)
-_HEAD = ("bulb", "partyhat", "nightcap", "headphones")
+_HEAD = ("question", "dots", "spark", "bulb", "partyhat", "nightcap", "headphones")
 _FACE = ("sunglasses", "spyglass")
 # props with moving pieces, animated by time instead of by frames
 _MOVING = ("yoyo", "plane", "bubbles", "kite", "watering", "bat", "headphones")
@@ -110,6 +112,7 @@ class Rig:
         self.sprites: dict = {}
         self.scale = 0
         self.drawn = None  # what the last picture showed
+        self.moving = False  # still on its way to the pose
 
     # -- motion ---------------------------------------------------------------------------------
     def _target(self, f: dict, walking: bool, lean: float) -> np.ndarray:
@@ -141,6 +144,9 @@ class Rig:
         target = self._target(f, walking, lean)
         if self.p is None:
             self.p = target.copy()
+        before = self.eyes, self.mouth, self.prop
+        if dt > 0.04 and np.abs(target - self.p).max() > 1.2:  # a new pose after a slow frame: start gently, don't jump
+            dt = 1 / 60
         n = max(1, math.ceil(dt * 240))
         h = dt / n
         for _ in range(n):
@@ -169,6 +175,15 @@ class Rig:
         want = f["mouth"] if f["mouth"] in _MOUTH_ART else ""
         self.mouth, self.mouth_open = swap(self.mouth, self.mouth_open, want, () if want else ("mw", "mh"))
         self._update_prop(f, dt)
+        # breathing and small drifts don't count: they look the same at 10 frames a second
+        self.moving = bool(np.abs(self.v).max() > 2.2 or np.abs(target - self.p).max() > .5
+                           or before != (self.eyes, self.mouth, self.prop) or min(self.eye_open, self.mouth_open) < 1
+                           or f["prop"] != self.prop or self.prop and (abs(1 - self.prop_size) > .03 or self.art_fade < 1))
+
+    @property
+    def playing(self) -> bool:
+        """Holding something with moving pieces."""
+        return self.prop in _MOVING
 
     def _update_prop(self, f: dict, dt: float) -> None:
         want = f["prop"]

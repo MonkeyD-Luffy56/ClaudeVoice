@@ -46,12 +46,17 @@ LIGHT = PERFORMANCE == "light" or PERFORMANCE != "full" and perf.weak()
 
 # Claude Code model alias: opus, sonnet or haiku. Haiku uses the least of your plan's limits;
 # most everyday commands never reach Claude at all (see local_commands.py).
-MODEL = _env("MODEL", "claude-opus-5-5")
-EFFORT = _env("EFFORT", "low")  # low = quickest replies; medium, high think longer; empty = the model's default
+# chosen in JuniperAI's settings (settings.json); an environment variable still wins
+MODEL = _env("MODEL", "") or str(setting("model", "") or "claude-opus-5-5")
+EFFORT = _env("EFFORT", "") if "CLAUDE_VOICE_EFFORT" in os.environ else str(setting("effort", "low"))
+MODELS = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5",
+          "claude-fable-5-2": "Fable 5.2"}
+EFFORTS = ("low", "medium", "high", "")  # "" = the model's own default
 # Start a fresh Claude conversation after this many idle seconds (old context costs tokens).
-CONTEXT_IDLE_RESET = float(_env("CONTEXT_RESET", "600"))
+CONTEXT_IDLE_RESET = float(_env("CONTEXT_RESET", "3000"))  # seconds; Claude keeps a conversation cached for an hour, so a new one costs more before that
 # Messaging: WhatsApp contacts saved by voice ("Claude, save Mom's number as ...").
 CONTACTS_FILE = ROOT / "contacts.json"
+USAGE_FILE = ROOT / "usage.json"  # tokens per day (usage.py)
 COUNTRY_CODE = _env("COUNTRY_CODE", "91")  # added to 10-digit numbers
 # Screen awareness: local log of which windows you used (never uploaded).
 ACTIVITY_LOG = ROOT / "activity.jsonl"
@@ -75,7 +80,32 @@ ONE_VOICE = _env("ONE_VOICE", "0") == "1"  # Hindi/Marathi in the same natural v
 VOICE_SEMITONES = float(_env("VOICE_SEMITONES", "3"))  # natural English voice
 VOICE_FORMANT = float(_env("VOICE_FORMANT", "1.0"))  # 1.05 = a smaller, cuter-sounding voice
 VOICE_PITCH_HZ = int(_env("VOICE_PITCH_HZ", "65"))  # Edge voices (Hindi, Marathi, fallback)
-MEMORY_FILE = ROOT / "memory.json"
+MEMORY_FILE = ROOT / "memory.db"
+OLD_MEMORY_FILE = ROOT / "memory.json"  # moved into memory.db the first time
+IDENTITY_FILE = ROOT / "identity.json"  # who the companion is (identity.py)
+EXPRESSIONS_FILE = ROOT / "expressions.json"  # animations it made itself (expressions.py)
+WORKSHOP = ROOT / "workshop"  # its notebook: research notes and small creative pieces
+# Its own time (studio.py). Each session uses some of your Claude plan; 0 turns that kind off.
+REFLECT_AFTER = int(_env("REFLECT_AFTER", "8"))  # things you said since the last reflection
+REFLECT_PER_DAY = int(_env("REFLECT_PER_DAY", "2"))
+OWN_SESSIONS = int(_env("OWN_SESSIONS", "4"))  # a day, together: exploring, its own projects, improving the app; also in the menu
+REST_AFTER = float(_env("REST_AFTER", "600"))  # idle seconds before the speech model and the voice give their memory back
+STARTS_PER_DAY = int(_env("STARTS_PER_DAY", "4"))  # conversations it may start by itself
+QUIET_HOURS = None  # no quiet hours unless you set some, from the menu or by voice
+NIGHT = [23, 8]  # what the menu's quiet-hours switch sets
+CHANGES_FILE = ROOT / "CHANGES.md"  # what changed in the app, newest first
+PLANS_FILE = ROOT / "plans.json"  # tasks, reminders and projects (planner.py)
+ROOM_FILE = ROOT / "room.json"  # its furniture (room.py)
+CURIOSITY_FILE = ROOT / "curiosity.json"  # its questions and what it found out (curiosity.py)
+CHAT_FILE = ROOT / "chat.json"
+OUTCOMES_FILE = ROOT / "outcomes.json"  # how its talk has landed: counts only (outcomes.py)  # the written chat's history (chat.py)
+TOGETHER_FILE = ROOT / "together.json"  # recurring topics and running jokes with you (together.py)
+HEART_FILE = ROOT / "heart.json"  # what it feels and is fond of (heart.py)
+VENTURES_FILE = ROOT / "ventures.json"  # its own projects and what it decided (ventures.py)
+PROPOSAL_FILE = ROOT / "proposal.json"  # a change to the app it made, waiting for you (selfwork.py)
+SESSION_FILE = ROOT / "session.json"  # how the last session ended (keep.py)
+BACKUPS = ROOT / "backups"  # daily copies of its memory and character (keep.py)
+RESEARCH_PER_DAY = int(_env("RESEARCH_PER_DAY", "6"))  # web research you ask for
 MASCOT_SIZE = float(_env("MASCOT_SIZE", "1"))  # 1 = the original size
 FPS = 30 if _env("FPS", "30" if LIGHT else "60") == "30" else 60  # the mascot's animation
 MASCOT_STYLE = _env("MASCOT_STYLE", "pixel").lower()  # pixel = the Claude critter; sticker = the pup art in assets/mascot
@@ -100,7 +130,9 @@ SHOT_WIDTH = int(_env("SHOT_WIDTH", "1280" if LIGHT else "1600"))  # wider = sha
 # Commenting on what you're doing, unasked: off, sometimes (every ~4 min at most) or often (~1.5 min).
 # Changed from the mascot's menu or by voice ("Claude, stop commenting"); saved in settings.json.
 COMMENTARY_DEFAULT = _env("COMMENTARY", "often")
-COMMENTARY_GAP = {"sometimes": 180.0, "often": 45.0}
+COMMENTARY_GAP = {"sometimes": 180.0, "often": 60.0}
+GLANCES_PER_HOUR = int(_env("GLANCES_PER_HOUR", "20"))  # each one sends the screen to Claude
+GLANCE_WIDTH = 1152  # a smaller picture than for your questions: the text on the screen goes along anyway
 # Hear what the PC plays (videos, clips, songs) from the sound output itself, transcribed locally.
 HEAR_PLAYBACK = _env("HEAR_PLAYBACK", "0" if LIGHT else "1") == "1"
 

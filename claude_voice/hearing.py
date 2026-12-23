@@ -79,7 +79,10 @@ class PlaybackHearing:
         buf: list[np.ndarray] = []
         levels: list[float] = []
         checked = time.monotonic()
-        with device.recorder(samplerate=RATE, channels=1, blocksize=RATE // 10) as rec:
+        with device.recorder(samplerate=RATE, channels=1, blocksize=RATE // 2) as rec:
+            # while it waits for sound, soundcard asks the driver for its timing over a thousand times a second;
+            # 20 looks a second are plenty with half a second of buffer (silence counts as silence after 0.2 s)
+            rec.__class__ = type("_Calm", (type(rec),), {"deviceperiod": (0.05, 0.2)})
             while not self._stop.is_set():
                 block = rec.record(numframes=_BLOCK)[:, 0].astype(np.float32)
                 if time.monotonic() - checked > 15:  # headphones plugged in or out: follow the default output

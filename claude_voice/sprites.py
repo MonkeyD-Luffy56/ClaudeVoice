@@ -116,6 +116,9 @@ def build_frame(
         "wink": [(lx, ey), (lx, ey + 1), (rx, ey + 1), (rx + 1, ey + 1)],
         "x": [(lx - 1, ey), (lx + 1, ey), (lx, ey + 1), (lx - 1, ey + 2), (lx + 1, ey + 2),
               (rx - 1, ey), (rx + 1, ey), (rx, ey + 1), (rx - 1, ey + 2), (rx + 1, ey + 2)],
+        "squint": [(lx - 1, ey + 1), (lx, ey + 1), (rx, ey + 1), (rx + 1, ey + 1)],
+        "skeptic": [(lx - 1, ey), (lx, ey), (lx - 1, ey + 1), (lx, ey + 1), (rx, ey + 1), (rx + 1, ey + 1)],
+        "laugh": [(lx - 1, ey - 1), (lx, ey), (lx - 1, ey + 1), (rx + 1, ey - 1), (rx, ey), (rx + 1, ey + 1)],
         "sparkle": [(lx - 1, ey), (lx, ey), (lx - 1, ey + 1), (lx, ey + 1),
                     (rx, ey), (rx + 1, ey), (rx, ey + 1), (rx + 1, ey + 1)],
     }[eyes]
@@ -210,6 +213,14 @@ PROPS: dict[str, tuple[str, int, int, list[list[str]]]] = {
     "poof": ("hand", -2, -2, [
         ["..W..", ".W.W.", "W.Y.W", ".W.W.", "..W.."],
         ["W...W", "..Y..", ".YWY.", "..Y..", "W...W"]]),
+    "question": ("head", -1, -6, [
+        [".YY.", "Y..Y", "..Y.", "....", "..Y."],
+        [".YY.", "Y..Y", "..Y.", "....", "..Y."]]),
+    "dots": ("head", -3, -3, [
+        ["W......"], ["W..W..."], ["W..W..W"]]),
+    "spark": ("head", -3, -6, [
+        ["...Y...", ".Y.Y.Y.", "..Y.Y..", "......."],
+        ["Y..Y..Y", ".Y...Y.", ".......", "Y.....Y"]]),
     "partyhat": ("head", -2, -5, [
         ["..Y..", "..M..", ".MYM.", ".YMY.", "MYMYM"],
         ["..W..", "..M..", ".MYM.", ".YMY.", "MYMYM"]]),

@@ -300,7 +300,7 @@ class LocalCommands:
             return None
         hits = _search_files(q, limit=5)
         if not hits:
-            return f"I couldn't find anything called {q} in your folders. Say Claude, google {q}, to search the web."
+            return f"I couldn't find anything called {q} in your folders. Say Juniper, google {q}, to search the web."
         subprocess.Popen(["explorer", "/select,", str(hits[0])])
         where = hits[0].parent.name
         more = f" I found {len(hits)} matches; showing the newest." if len(hits) > 1 else ""
@@ -361,7 +361,7 @@ class LocalCommands:
             msg = self._orig[start:start + len(msg)]
         number = contacts.get(name) or next((v for k, v in contacts.items() if k.split()[0] == name.split()[0]), None)
         if not number:
-            return (f"I don't have {name}'s number yet. Say: Claude, save {name}'s number as, and then the number. "
+            return (f"I don't have {name}'s number yet. Say: Juniper, save {name}'s number as, and then the number. "
                     f"You can also add people to contacts dot json in the Claude Voice folder.")
         # Drafts only: the message is typed into the chat and you press send yourself.
         os.startfile(f"whatsapp://send?phone={number}&text={quote(romanize(msg))}")

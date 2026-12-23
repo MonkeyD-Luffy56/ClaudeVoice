@@ -18,6 +18,12 @@ def ram_gb() -> float:
     return m.total / 2**30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else 8.0
 
 
+def ram_free() -> float:
+    """GB of memory nobody is using at this moment."""
+    m = _Memory(length=ctypes.sizeof(_Memory))
+    return m.free / 2**30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else 0.0
+
+
 @lru_cache
 def cores() -> int:
     """Real processor cores (not counting hyper-threads)."""

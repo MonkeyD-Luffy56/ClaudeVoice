@@ -16,9 +16,11 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import config
+from . import config, usage
+from .memory import Memory
 
 log = logging.getLogger(__name__)
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -28,67 +30,48 @@ class BrainError(RuntimeError):
     pass
 
 
-_SECRET = re.compile(r"(password|passcode|\bpin\b|otp|api[ _-]?key|token|secret|cvv|card number)", re.I)
+class LimitError(BrainError):
+    """The Claude plan is used up for now."""
+
+    def __init__(self, back: datetime) -> None:
+        self.back = f"{back:%I:%M %p}".lstrip("0")
+        super().__init__(f"The Claude plan is used up until about {self.back}")
 
 
-class Memory:
-    """What Claude keeps between conversations, in memory.json: facts about the user (Claude adds and
-    removes them with "remember" / "forget" in its replies) and the last few things you both said,
-    so a fresh conversation (after a restart or an idle reset) picks up where you left off."""
+_LIMIT = re.compile(r"(?:hit|reached) your .*limit|usage limit", re.I)
+_RESETS = re.compile(r"resets (?:at )?(\d{1,2})(?::(\d\d))?\s*([ap])m", re.I)
+_back: datetime | None = None  # when the plan is usable again
 
-    def __init__(self, path: Path, max_facts: int = 80, max_recent: int = 16) -> None:
-        self.path, self.max_facts, self.max_recent = path, max_facts, max_recent
-        self.facts: list[str] = []
-        self.recent: list[list[str]] = []
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.facts, self.recent = list(data.get("facts", [])), list(data.get("recent", []))
-        except (OSError, ValueError):
-            pass
 
-    def prompt(self) -> str:
-        parts = ["\n\n# Your memory (kept across restarts)"]
-        parts.append("Facts about the user:\n" + ("\n".join(f"- {f}" for f in self.facts) or "(none yet)"))
-        if self.recent:
-            lines = [f"{'User' if who == 'user' else 'You'}: {what}" for who, what in self.recent]
-            parts.append("The last things you two said, before this conversation started (carry on naturally; "
-                         "don't recap them unless it fits):\n" + "\n".join(lines))
-        return "\n\n".join(parts)
+def limit_ends(message: str, now: datetime) -> datetime:
+    """When a "you've hit your limit, resets 6:20am" message says it's over; an hour from now if it doesn't say."""
+    m = _RESETS.search(message)
+    if not m or not 1 <= int(m[1]) <= 12 or int(m[2] or 0) > 59:
+        return now + timedelta(hours=1)
+    at = now.replace(hour=int(m[1]) % 12 + (12 if m[3].lower() == "p" else 0), minute=int(m[2] or 0), second=0, microsecond=0)
+    if at <= now:
+        at += timedelta(days=1)
+    return at + timedelta(minutes=1) if at - now < timedelta(hours=6) else now + timedelta(minutes=10)
 
-    def note(self, message: str, raw_reply: str) -> None:
-        reply = parse_reply(raw_reply)
-        said = re.sub(r"\[[^\]]*\]", "", " ".join(line for line in message.splitlines()
-                                                 if not line.lstrip().startswith("[") and "same JSON format" not in line)).strip()
-        changed = False
-        if said:
-            self.recent.append(["user", said[:300]])
-        if str(reply.get("say") or "").strip() and (said or not message.startswith("[Observation")):
-            self.recent.append(["you", re.sub(r"\s*\[[a-z ]+\]", "", str(reply["say"]))[:300]])
-        if said or reply.get("say"):
-            self.recent, changed = self.recent[-self.max_recent:], True
-        for words in reply.get("forget") or []:
-            w = str(words).lower().strip()
-            if w:
-                keep = [f for f in self.facts if w not in f.lower()]
-                changed |= len(keep) != len(self.facts)
-                self.facts = keep
-        for fact in reply.get("remember") or []:
-            fact = str(fact).strip()[:200]
-            if fact and not _SECRET.search(fact) and fact.lower() not in (f.lower() for f in self.facts):
-                self.facts = (self.facts + [fact])[-self.max_facts:]
-                log.info("Remembered: %s", fact)
-                changed = True
-        if changed:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"facts": self.facts, "recent": self.recent}, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
-            tmp.replace(self.path)
+
+def limited() -> bool:
+    """Is the plan used up? Then nothing unasked is sent to Claude; what the user asks for is still tried."""
+    return _back is not None and datetime.now() < _back
 
 
 class Brain:
+    name, soft, hard = "live", 24_000, 48_000  # defaults; see __init__
+    share = None  # another Brain whose instructions this one may reuse word for word (see _instructions)
+    _text, _built = "", -1e9
     def __init__(self, model: str, prompt_file: Path, workdir: Path, log_file: Path, idle_reset: float = 0,
-                 memory_file: Path | None = None) -> None:
-        self.memory = Memory(memory_file) if memory_file else None
+                 memory: Memory | None = None, extra=lambda: "", on_reply=lambda reply: None, name: str = "live") -> None:
+        self.name = name  # each conversation has its own prompt file
+        # tokens Claude re-reads with every message: start fresh past soft at a pause, always past hard. Each fresh start
+        # takes the facts, the last lines you two said, her mood and what she's thinking about (memory.py, extra)
+        self.soft, self.hard = 24_000, 48_000
+        self.extra = extra  # more text for the system prompt, asked for at every fresh start
+        self.on_reply = on_reply
+        self.memory = memory
         self.idle_reset = idle_reset  # forget old context after this many idle seconds (saves tokens)
         self._last_ask = 0.0
         self.model = model
@@ -102,8 +85,30 @@ class Brain:
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
         self._turns = 0
-        self.max_turns = 40  # start fresh after this many messages, so old context doesn't pile up
+        self.max_turns = 10**9  # not by count: by measured size and pauses (soft, hard, idle_reset)
         self._closed = False
+        self.conversation = 0  # goes up with every fresh start: what was sent before is unknown to the new one
+        self.size = 0  # tokens Claude reads again with every message of this conversation
+
+    def _stale(self) -> bool:
+        """Is a fresh conversation cheaper than going on? Long ones are re-read with every message; the last lines and
+        the facts go along to the new one (memory.py), so it still knows what you were talking about."""
+        idle = time.monotonic() - self._last_ask
+        return bool(self.idle_reset and idle > self.idle_reset) or self._turns >= self.max_turns \
+            or self.size > self.soft and idle > 120 or self.size > self.hard
+
+    def prepare(self) -> None:
+        """Call before putting a message together: afterwards the conversation it will land in is settled."""
+        with self._lock:
+            if self._alive() and self._stale():
+                log.info("Starting a fresh conversation (%d messages, %d tokens)", self._turns, self.size)
+                self._stop()
+            try:
+                if not self._alive():
+                    self._start()
+            except (BrainError, OSError):
+                log.exception("Claude Code could not be started")  # ask() tries again and reports it
+            self._last_ask = time.monotonic()
 
     def keep_warm(self) -> None:
         """Always have a Claude Code process started and waiting, so a reply never pays the start-up
@@ -132,6 +137,9 @@ class Brain:
 
     # -- process ---------------------------------------------------------
     def _start(self) -> None:
+        # in a file: with memory and identity added it can outgrow what a Windows command line allows
+        prompt = self.log_file.with_name(f"prompt.{self.name}.tmp")
+        prompt.write_text(self._instructions(), encoding="utf-8")
         cmd = [
             self.claude, "-p",
             "--model", self.model,
@@ -142,10 +150,11 @@ class Brain:
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",  # lets speech start before the reply is finished
-            "--system-prompt", self.prompt_file.read_text(encoding="utf-8") + (self.memory.prompt() if self.memory else ""),
+            "--system-prompt-file", str(prompt),
         ]
         self._lines = queue.Queue()
-        self._turns = 0
+        self._turns, self.size = 0, 0
+        self.conversation += 1
         err = open(self.log_file.with_suffix(".claude-stderr.log"), "a", encoding="utf-8")
         self._proc = subprocess.Popen(
             cmd,
@@ -192,18 +201,32 @@ class Brain:
         self._proc = None
 
     # -- asking ----------------------------------------------------------
+    def _instructions(self) -> str:
+        """Her instructions, with her memory and state as of now. A conversation that shares (glances) takes the other's
+        exact text if that one started in the last 50 minutes: Claude then reads it from its cache instead of
+        storing it again, the biggest cost of a fresh start. Her state in it can be up to that old."""
+        other = self.share
+        if other is not None and other._alive() and time.monotonic() - other._built < 3000 and other._text:
+            text = other._text
+        else:
+            text = self.prompt_file.read_text(encoding="utf-8") + self.extra() + (self.memory.prompt() if self.memory else "")
+        self._text, self._built = text, time.monotonic()
+        return text
+
     def busy(self) -> bool:
         return self._lock.locked()
 
-    def ask(self, text: str, timeout: float = 120, image: bytes | None = None, on_partial=None) -> str:
+    def idle(self) -> float:
+        """Seconds since the last message, or 0 if no Claude Code process is running."""
+        return time.monotonic() - self._last_ask if self._alive() else 0.0
+
+    def ask(self, text: str, timeout: float = 120, image: bytes | None = None, on_partial=None, why: str = usage.CONVERSATION) -> str:
         """Send one message (optionally with a JPEG) and return Claude's reply text.
-        on_partial(text_so_far) is called as the reply streams in."""
+        on_partial(text_so_far) is called as the reply streams in. why: its category in usage.json."""
+        global _back
         with self._lock:
-            if self.idle_reset and self._alive() and time.monotonic() - self._last_ask > self.idle_reset:
-                log.info("Idle for a while: starting a fresh conversation")
-                self._stop()
-            elif self._alive() and self._turns >= self.max_turns:
-                log.info("Long conversation: starting a fresh one")
+            if self._alive() and self._stale():
+                log.info("Starting a fresh conversation (%d messages, %d tokens)", self._turns, self.size)
                 self._stop()
             self._last_ask = time.monotonic()
             for attempt in (1, 2):
@@ -211,19 +234,28 @@ class Brain:
                     self._start()
                 try:
                     self._turns += 1
-                    reply = self._exchange(text, timeout, image, on_partial)
+                    reply = self._exchange(text, timeout, image, on_partial, why)
+                    _back = None
                     if self.memory:
                         try:
-                            self.memory.note(text, reply)
+                            self.memory.note(text, parse_reply(reply))
                         except Exception:
                             log.exception("Could not save memory")
+                    try:
+                        self.on_reply(parse_reply(reply))
+                    except Exception:
+                        log.exception("Could not take in the reply")
                     return reply
                 except BrainError as exc:
                     log.warning("Claude Code exchange failed (%s), attempt %d", exc, attempt)
                     self._stop()
+                    if _LIMIT.search(str(exc)):  # trying again wouldn't help
+                        _back = limit_ends(str(exc), datetime.now())
+                        raise LimitError(_back) from exc
             raise BrainError("Claude Code did not answer")
 
-    def _exchange(self, text: str, timeout: float, image: bytes | None = None, on_partial=None) -> str:
+    def _exchange(self, text: str, timeout: float, image: bytes | None = None, on_partial=None, why: str = usage.CONVERSATION) -> str:
+        began = time.monotonic()
         content: str | list = text
         if image:
             content = [
@@ -269,6 +301,9 @@ class Brain:
                     if block.get("type") == "text":
                         texts.append(block.get("text", ""))
             elif kind == "result":
+                if why in (usage.CONVERSATION, usage.SPOKEN) and parse_reply(str(event.get("result") or "")).get("actions"):
+                    why = usage.PLANNING  # a request that turned into things to do on the PC
+                self.size = usage.count(event.get("usage"), why, time.monotonic() - began, bool(image)) or self.size
                 if event.get("is_error"):
                     raise BrainError(str(event.get("result") or event.get("subtype")))
                 return (event.get("result") or "\n".join(texts)).strip()

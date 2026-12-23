@@ -36,6 +36,7 @@ _gdi.CreateDIBSection.argtypes = [wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINT
 _gdi.CreateDIBSection.restype = wt.HBITMAP
 _gdi.SelectObject.argtypes, _gdi.SelectObject.restype = [wt.HDC, wt.HGDIOBJ], wt.HGDIOBJ
 _gdi.DeleteObject.argtypes = [wt.HGDIOBJ]
+_gdi.DeleteDC.argtypes = [wt.HDC]
 
 _EXSTYLE, _LAYERED, _ULW_ALPHA = -20, 0x00080000, 2
 
@@ -67,6 +68,13 @@ class LayeredWindow:
             _gdi.DeleteObject(self.bitmap)
         self.bitmap, self.size = bitmap, (w, h)
         self.pixels = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_ubyte)), (h, w, 4))
+
+    def release(self) -> None:
+        """Give the picture's memory back (the next show() makes a new one)."""
+        if self.bitmap:
+            _gdi.DeleteDC(self.dc)
+            _gdi.DeleteObject(self.bitmap)
+            self.dc, self.bitmap, self.size, self.pixels = _gdi.CreateCompatibleDC(None), None, (0, 0), None
 
     def show(self, image: np.ndarray | None, x: int, y: int) -> bool:
         """Move to (x, y) and show a premultiplied BGRA image (None = same picture as before)."""

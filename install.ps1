@@ -83,10 +83,12 @@ foreach ($f in "kokoro-v1.0.onnx", "voices-v1.0.bin") {
 }
 }
 
-Step "Adding Claude Voice to Startup and the Start menu"
+Step "Adding JuniperAI to Startup and the Start menu"
 $shell = New-Object -ComObject WScript.Shell
 $programs = [Environment]::GetFolderPath("Programs")
-foreach ($lnk in "$programs\Startup\Claude Voice.lnk", "$programs\Claude Voice.lnk") {
+# the old names (from before the rename) would start her twice
+Remove-Item "$programs\Startup\Claude Voice.lnk", "$programs\Claude Voice.lnk" -ErrorAction SilentlyContinue
+foreach ($lnk in "$programs\Startup\JuniperAI.lnk", "$programs\JuniperAI.lnk") {
     $s = $shell.CreateShortcut($lnk)
     $s.TargetPath = "$root\.venv\Scripts\pythonw.exe"
     $s.Arguments = "-m claude_voice.app"
@@ -101,8 +103,8 @@ Write-Host "If it isn't yet: a Claude window opens next. Sign in, then type /exi
 $answer = Read-Host "Open Claude Code to sign in now? (y/n)"
 if ($answer -match "^y") { claude }
 
-Step "Starting Claude Voice"
-Start-Process "$programs\Startup\Claude Voice.lnk"
+Step "Starting JuniperAI"
+Start-Process "$programs\Startup\JuniperAI.lnk"
 Write-Host "`nDone. The mascot appears in a few seconds (the first start downloads the speech model, so allow a minute or two)." -ForegroundColor Green
 Write-Host "It starts by itself whenever you log in to Windows."
 Read-Host "Press Enter to close"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
 import os
@@ -39,12 +40,12 @@ class Transcriber:
     """Two-stage local speech recognition (faster-whisper, CPU).
 
     Stage 1 (fast model, ~0.5 s) hears every utterance and spots the wake word; it is
-    primed with "Hey Claude." which makes it catch the name reliably, even with an
+    primed with "Hey Juniper." which makes it catch the name reliably, even with an
     Indian-English accent, without inventing speech from noise. Stage 2 (accurate model,
     ~1.6 s) re-listens when stage 1 was unsure or the request needs exact words.
     """
 
-    PROMPT = "Hey Claude."
+    PROMPT = "Hey Juniper."
 
     def __init__(self, model_name: str, accurate_name: str = "", vocabulary=lambda: []) -> None:
         # between sounds its threads should sleep, not spin waiting for more (half the processor time)
@@ -52,6 +53,7 @@ class Transcriber:
         from faster_whisper import WhisperModel
 
         self._Model = WhisperModel
+        self.parked, self.used = False, time.monotonic()
         self.multi = model_name == "auto" or not model_name.endswith(".en")  # Hindi, Marathi and English
         self.last_lang = "en"
         if model_name == "auto":
@@ -82,7 +84,7 @@ class Transcriber:
             for d in glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "*", "bin")):
                 os.add_dll_directory(d)
                 os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-            self.model = WhisperModel("large-v3-turbo", device="cuda", compute_type="float16")
+            self.model = WhisperModel("large-v3-turbo", device="cuda", compute_type="int8_float16")  # half the memory of float16
             self.model.transcribe(np.zeros(16000, np.float32), language="en")  # load the GPU libraries now
             log.info("Speech recognition: large-v3-turbo on the GPU (English, Hindi, Marathi)")
             return "large-v3-turbo"
@@ -90,6 +92,27 @@ class Transcriber:
             log.warning("GPU speech recognition unavailable (%s); using small on the CPU", exc)
             self.model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=perf.threads())
             return "small"
+
+    def rest(self, unused: float) -> None:
+        """Nothing heard for a while: park the model in normal memory, which frees the graphics card.
+        Getting it back takes about 0.2 s, at the next sound that could be speech."""
+        if self.parked or self.model.model.device != "cuda" or time.monotonic() - self.used < unused:
+            return
+        if self._lock.acquire(blocking=False):
+            try:
+                self.model.model.unload_model(to_cpu=True)
+                self.parked = True
+                log.info("Speech model parked; the graphics card's memory is free")
+            finally:
+                self._lock.release()
+
+    def _unpark(self) -> None:
+        """Call with the lock held, before using the model."""
+        self.used = time.monotonic()
+        if self.parked:
+            self.model.model.load_model()
+            self.parked = False
+            log.info("Speech model back on the graphics card (%.2f s)", time.monotonic() - self.used)
 
     @staticmethod
     def _encode_once(model) -> None:
@@ -141,6 +164,7 @@ class Transcriber:
 
     def _run(self, model, audio: np.ndarray, beam: int, prompt: bool = True) -> tuple[str, float]:
         with self._lock:
+            self._unpark()
             return self._transcribe(model, audio, beam, prompt)
 
     def _transcribe(self, model, audio: np.ndarray, beam: int, prompt: bool) -> tuple[str, float]:
@@ -159,7 +183,7 @@ class Transcriber:
             without_timestamps=True,
             condition_on_previous_text=False,
             initial_prompt=self.PROMPT if prompt and not self.multi else None,
-            hotwords=", ".join(["Claude"] + words),
+            hotwords=", ".join(["Juniper", "Claude"] + words),
             temperature=[0.0, 0.4],
             **self._limits(model, audio),
         )
@@ -170,7 +194,7 @@ class Transcriber:
                 conf = min(conf, seg.avg_logprob)
         text = " ".join(_REPEAT.sub(r"\1 ", " ".join(kept)).split())  # "Claude, Claude, Claude..." glitch -> "Claude"
         plain =re.sub(r"[^\w ]", "", text.lower()).strip()
-        if plain in _HALLUCINATIONS or plain == "hey claude" and conf < -0.6:
+        if plain in _HALLUCINATIONS or plain in ("hey claude", "hey juniper") and conf < -0.6:
             return "", 0.0
         return text, conf
 
@@ -205,6 +229,7 @@ class Transcriber:
             if not speech:
                 return ""
             audio = np.concatenate(collect_chunks(audio, speech)[0])
+            self._unpark()
             language = "en"
             if self.multi:
                 chance = self._languages(model, audio)
@@ -244,7 +269,9 @@ MOODS = {
     "neutral": (0, 0, 0), "happy": (5, 6, 4), "excited": (12, 12, 10), "playful": (5, 7, 3),
     "calm": (-5, -2, -6), "sad": (-14, -9, -12), "sympathetic": (-9, -4, -8), "serious": (-3, -5, 0),
     "surprised": (9, 11, 8), "annoyed": (3, -4, 6), "sleepy": (-16, -7, -14), "nervous": (9, 4, -6),
-    "proud": (2, 3, 6), "curious": (2, 5, 0),
+    "proud": (4, 3, 6), "curious": (6, 5, 2),
+    "amused": (6, 5, 3), "confused": (-3, 4, -2), "thinking": (-3, -1, -2), "analysing": (1, -1, 0),
+    "focused": (0, -2, 0), "disagreeing": (3, -2, 3), "skeptical": (-2, -2, 0),
 }
 
 
@@ -321,12 +348,28 @@ class NaturalVoice:
             self.args = [str(config.VOICE_SEMITONES), str(config.VOICE_FORMANT)]
         self.closed = False
         self.ready = False
+        self.resting = False  # its process is stopped until you are back
+        self.used = time.monotonic()
         self._proc: subprocess.Popen | None = None
         self._waiting: queue.Queue = queue.Queue()
         self.cache: dict[str, bytes] = {}  # ready-made short answers
         self._lock = threading.Lock()
         if self.python.exists() and self.script.exists():
             threading.Thread(target=self._start, name="natural-voice", daemon=True).start()
+
+    def rest(self, unused: float) -> None:
+        """Stop its process (over a gigabyte of memory) after being silent that long."""
+        if self.ready and time.monotonic() - self.used > unused and self._waiting.empty():
+            self.resting, self.ready = True, False
+            self._proc.kill()
+            log.info("The voice is resting; its memory is free")
+
+    def wake(self) -> None:
+        """Start it again (a few seconds)."""
+        with self._lock:
+            if self.resting and not self.closed:
+                self.resting = False
+                threading.Thread(target=self._start, name="natural-voice", daemon=True).start()
 
     def _start(self) -> None:
         import struct
@@ -352,8 +395,10 @@ class NaturalVoice:
                 elif "it/s]" not in line and "Inference..." not in line:
                     err.write(line)
                     err.flush()
+            if self._proc is not proc:  # it rested, and a new one took over
+                return
             self.ready = False
-            if not self.closed:
+            if not self.closed and not self.resting:
                 log.warning("Natural voice stopped; using the Edge voice")
             while not self._waiting.empty():  # nothing more will come
                 self._waiting.get().put(None)
@@ -374,6 +419,8 @@ class NaturalVoice:
         """Make the short answers to "Claude?" ahead of time, so they play instantly."""
         voice = self.voice
         for text in self.QUICK:
+            if text in self.cache:
+                continue
             got = self.speak(text)
             try:
                 pcm = got.get(timeout=30) if got else None
@@ -405,6 +452,11 @@ class NaturalVoice:
             out: queue.Queue = queue.Queue()
             out.put(self.cache[text])
             return out
+        self.used = time.monotonic()
+        if self.resting:  # asked to speak before it was woken: a few seconds' wait keeps the same voice
+            self.wake()
+            while not self.ready and time.monotonic() - self.used < 10:
+                time.sleep(0.05)
         if not self.ready or self._proc is None or self._proc.poll() is not None:
             return None
         out = queue.Queue()
@@ -457,6 +509,8 @@ class Speaker:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._stream = None
+        self._loud: collections.deque = collections.deque(maxlen=400)  # (when, how loud) of the sound being played
+        self._loud_end, self._peak = 0.0, 3000.0
         self._online = True
         self._edge_down = 0.0
         self.natural = NaturalVoice(voices.current()) if config.NATURAL_VOICE else None
@@ -516,8 +570,8 @@ class Speaker:
                         began = True
                         self.on_begin()
                     self.on_mood(mood or "neutral")
-                    log.info("Claude: %s", text)
-                    print(f"  Claude: {text}")
+                    log.info("Juniper: %s", text)
+                    print(f"  Juniper: {text}")
                     if not self._play(text, chunks):
                         # The online voice failed (no internet?): keep the same high voice if we can
                         backup = None
@@ -534,6 +588,7 @@ class Speaker:
 
     def stop(self) -> None:
         self._stop.set()
+        self._loud_end = 0.0
         for p in list(self._procs) + [self._proc]:
             if p and p.poll() is None:
                 p.kill()
@@ -682,8 +737,27 @@ class Speaker:
             if not started:
                 started = True
                 self.on_start(strip_tags(text))  # subtitle appears with the first sound
+            self._measure(b)
             self._stream.write(b)
         return started or self._stop.is_set()
+
+    def _measure(self, pcm: bytes) -> None:
+        """Note how loud each 40 ms of this sound is and when it will be heard, for the mouth."""
+        sound = np.frombuffer(pcm[:len(pcm) // 2 * 2], np.int16).astype(np.float32)
+        at = max(time.monotonic() + float(self._stream.latency or 0), self._loud_end)
+        step = self.RATE // 25
+        for i in range(0, len(sound), step):
+            level = float(np.sqrt(np.mean(sound[i:i + step] ** 2)))
+            self._peak = max(level, self._peak * 0.998, 800.0)
+            self._loud.append((at + i / self.RATE, level / self._peak))
+        self._loud_end = at + len(sound) / self.RATE
+
+    def loudness(self) -> float | None:
+        """How loud its voice is right now, 0 to 1; None when that isn't known (another voice, or silence)."""
+        now = time.monotonic()
+        if now > self._loud_end + 0.1:
+            return None
+        return next((level for at, level in reversed(list(self._loud)) if at <= now), 0.0)
 
     def _close_stream(self) -> None:
         s, self._stream = self._stream, None

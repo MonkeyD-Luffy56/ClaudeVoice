@@ -83,6 +83,44 @@ def grab(left: int, top: int, width: int, height: int, shrink: tuple[int, int] |
     return buf[:, :, :3]
 
 
+def presenting(title: str = "") -> bool:
+    """Is a presentation being given (Windows' own presentation mode, or a slide show in front)?"""
+    state = ctypes.c_int(0)
+    try:
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value == 4:
+            return True
+    except (AttributeError, OSError):
+        pass
+    return bool(re.search(r"slide show|presenter view|now presenting", title, re.I))
+
+
+_WNF_QUIET = ctypes.c_ulonglong(0x0D83063EA3BF1C75)  # Focus assist / Do not disturb profile
+
+
+def do_not_disturb() -> bool:
+    """Has the user told Windows not to disturb them: Do not disturb or Focus assist, notifications off, or Windows'
+    own busy, full-screen, presentation or quiet-time state?"""
+    state = ctypes.c_int(0)
+    try:
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in (2, 3, 4, 6):
+            return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        value, size, stamp = ctypes.c_uint32(0), ctypes.c_ulong(4), ctypes.c_ulong(0)
+        if ctypes.windll.ntdll.NtQueryWnfStateData(ctypes.byref(_WNF_QUIET), None, None, ctypes.byref(stamp), ctypes.byref(value),
+                                                   ctypes.byref(size)) == 0 and size.value >= 4 and value.value:
+            return True
+    except (AttributeError, OSError):
+        pass
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings") as k:
+            return winreg.QueryValueEx(k, "NOC_GLOBAL_SETTING_TOASTS_ENABLED")[0] == 0
+    except (OSError, ImportError):
+        return False
+
+
 def screen_size() -> tuple[int, int]:
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
@@ -215,6 +253,16 @@ class Ocr:
             raise RuntimeError("no OCR language installed")
         self.max_dim = int(OcrEngine.max_image_dimension)
         self.loop = asyncio.new_event_loop()
+
+    def words(self, bgr: np.ndarray) -> list[tuple[str, float, float, float, float]]:
+        """Every word as (text, x, y, width, height). The picture must fit within max_dim."""
+        h, w = bgr.shape[:2]
+        writer = self._DataWriter()
+        writer.write_bytes(np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)).tobytes())
+        bitmap = self._SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(), self._fmt, w, h)
+        result = self.loop.run_until_complete(self.engine.recognize_async(bitmap))
+        return [(wd.text, wd.bounding_rect.x, wd.bounding_rect.y, wd.bounding_rect.width, wd.bounding_rect.height)
+                for line in result.lines for wd in line.words]
 
     def read(self, bgr: np.ndarray, origin: tuple[int, int] = (0, 0)) -> list[tuple[str, tuple[int, int, int, int]]]:
         """OCR lines as (text, (x, y, w, h)) in screen coordinates."""
@@ -402,17 +450,29 @@ class ScreenWatcher:
                 self._sample(t0)
             except Exception:
                 log.exception("Screen sample failed")
-            gap = 0.5 if config.LIGHT else 0.25
-            if idle_seconds() > 60 and not any(self._motion_hist):
-                gap = 1.0  # nobody's there and nothing moves
-            self._stop.wait(max(0.05, gap - (time.monotonic() - t0)))
+            self._wait(t0 + self._gap())
+
+    def _gap(self) -> float:
+        """Seconds until the next look: often while a video or the picture moves, rarely when nothing does."""
+        moving = any(m > 0.003 for m in list(self._motion_hist)[-6:])
+        if not moving:
+            return 2.0 if idle_seconds() > 60 else 1.0
+        return 0.5 if config.LIGHT or self.state.kind not in ("video", "game") else 0.25
+
+    def _wait(self, until: float) -> None:
+        """Sleep until then, or until another window comes to the front (asking that costs nothing)."""
+        front = user32.GetForegroundWindow()
+        while (left := until - time.monotonic()) > 0 and not self._stop.wait(max(0.05, min(left, 0.25))):
+            if user32.GetForegroundWindow() != front:
+                return
 
     def _sample(self, now: float) -> None:
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return
         app, title = process_name(hwnd), window_title(hwnd)
-        if app in {"python", "pythonw"} and title == "Claude Voice":
+        if app in {"python", "pythonw"} and title in ("Claude Voice", "JuniperAI") or title.endswith(" — JuniperAI") \
+                or app == "chrome" and title.startswith("Juniper's window"):
             return  # that's us
         sw, sh = screen_size()
         l, t, r, b = frame_rect(hwnd)
