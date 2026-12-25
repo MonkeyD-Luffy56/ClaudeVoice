@@ -52,3 +52,7 @@ proposal.tmp
 her_browser/
 her_window.json
 her_window.tmp
+chat_archive/
+android/build/
+android/JuniperAI.apk
+android/*.idsig

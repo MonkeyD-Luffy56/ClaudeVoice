@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Juniper" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#1B1714</item>
+        <item name="android:colorPrimaryDark">#1B1714</item>
+        <item name="android:colorAccent">#D97757</item>
+        <item name="android:colorControlActivated">#D97757</item>
+        <item name="android:colorControlNormal">#A89D92</item>
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:textColorPrimary">#F3ECE4</item>
+        <item name="android:textColorSecondary">#A89D92</item>
+        <item name="android:textColorHint">#7D736A</item>
+        <item name="android:statusBarColor">#1B1714</item>
+        <item name="android:navigationBarColor">#1F1A17</item>
+    </style>
+</resources>

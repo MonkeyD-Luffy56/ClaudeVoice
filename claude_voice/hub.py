@@ -506,7 +506,7 @@ class Hub:
             sig = ("none", self.error)
         else:
             items = a.chat.items[-4:]
-            sig = (len(a.chat.items), [p.get("last") for p in a.ventures.all("active")], len(a.curiosity.items),
+            sig = (a.chat.total, [p.get("last") for p in a.ventures.all("active")], len(a.curiosity.items),
                    sum(len(i["known"]) for i in a.curiosity.items), self._activity(), tuple(n for n, *_ in a.heart.now()[:3]))
         if not self._changed("home", sig):
             return
@@ -643,17 +643,18 @@ class Hub:
         ask = self.box.get("ask")
         if items and items[-1]["who"] == "you":
             self.box["ask"] = ask = None
-        if (len(items), live, ask is not None) == (st["shown"], st["live"], st.get("asked")):
+        if (a.chat.total, live, ask is not None) == (st["shown"], st["live"], st.get("asked")):
             self._chat_state_line()
             return
         at_end = t.yview()[1] > 0.98
         t.configure(state="normal")
-        if st["shown"] > len(items):
-            st.update(shown=0, day="")
+        new, total, redraw = a.chat.since(st["shown"])
+        if redraw:
+            st.update(day="")
             t.delete("1.0", "end")
         if (old := t.tag_ranges("live")):
             t.delete(old[0], old[-1])
-        for m in items[st["shown"]:][-300:]:
+        for m in new[-300:]:
             day = m["at"][:10]
             if day != st["day"]:
                 st["day"] = day
@@ -669,9 +670,9 @@ class Hub:
             t.insert("end", "writing…\n", ("time", "live"))
             t.insert("end", live + "\n", "live")
         t.configure(state="disabled")
-        if at_end or len(items) != st["shown"]:
+        if at_end or new:
             t.see("end")
-        st.update(shown=len(items), live=live, asked=ask is not None)
+        st.update(shown=total, live=live, asked=ask is not None)
         if self.visible() and self.page == "conversation":
             a.chat.unread = 0
         for b in self.asks.winfo_children():
@@ -1425,8 +1426,8 @@ class Hub:
                   (("her_window", True), ("window_hidden", False), ("window_paused", False))}
             switch(g, "Let her watch and read in her own window", wv["her_window"], lambda: act["window"]("on", wv["her_window"].get()),
                    "A small window in the bottom-right corner, her own browser. Muted, never takes your keyboard or mouse.")
-            choice(g, "How much she watches", [(2, "A little"), (4, "Normal"), (8, "A lot")],
-                   lambda: config.setting("watch_sessions", 4),
+            choice(g, "How much she watches", [(4, "A little"), (8, "Normal"), (12, "A lot")],
+                   lambda: config.setting("watch_sessions", 8),
                    lambda v: (config.save_setting("watch_sessions", v), config.save_setting("watch_minutes", v * 15)))
             switch(g, "Hide her window (she carries on)", wv["window_hidden"], lambda: act["window"]("hide", wv["window_hidden"].get()))
             switch(g, "Pause her watching", wv["window_paused"], lambda: act["window"]("pause", wv["window_paused"].get()))

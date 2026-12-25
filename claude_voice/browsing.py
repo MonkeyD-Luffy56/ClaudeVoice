@@ -1,7 +1,9 @@
 """Her own window: a small, separate Chrome in the bottom-right corner, where she searches, reads web pages and
 watches short videos on her own.
 
-- It's her browser, not yours: its own profile (the her_browser folder), never signed in to anything. She finds videos
+- It's her browser, not yours: its own profile (the her_browser folder, named Juniper). It's signed in only to the
+  accounts you made for her, and only by you: "Open her Chrome" (her menu, or the Juniper shortcut) opens that folder
+  as a normal Chrome nobody controls, where Google lets you sign in; her window waits until you close it. She finds videos
   with YouTube's Restricted Mode on (it's off only to fetch the chosen video's transcript, which it otherwise hides). Nothing about you is in it, and it never touches your browser or your tabs.
 - It never takes the keyboard or the mouse from you: it's started in the background and only ever moved without
   being activated (only you move it: drag it and it stays where you put it). It hides while a full-screen program is in front (a game, a film, a presentation), fades and lets
@@ -39,7 +41,10 @@ PROFILE = config.ROOT / "her_browser"
 STATE = config.ROOT / "her_window.json"
 FOLDER = config.WORKSHOP / ".window"
 TITLE = "Juniper's window"
-LIMITS = {"watch_sessions": 4, "watch_minutes": 60, "window_cpu": 75, "window_ram_mb": 1200, "window_gpu": False}
+YOURS_FLAG = config.ROOT / "her_browser.yours"  # there while you're opening her Chrome for yourself: her window steps aside
+_OFFLINE = re.compile(r"net::ERR_(CERT_|SSL_|NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|NETWORK_CHANGED|CONNECTION_|TIMED_OUT|"
+                      r"ADDRESS_UNREACHABLE|PROXY_|TUNNEL_CONNECTION_FAILED|BAD_SSL)")  # the connection, not the page
+LIMITS = {"watch_sessions": 8, "watch_minutes": 120, "window_cpu": 75, "window_ram_mb": 1200, "window_gpu": False}
 _SKIP_SITES = re.compile(r"(youtube\.com|youtu\.be|facebook\.com|instagram\.com|tiktok\.com|twitter\.com|x\.com|pinterest\.|linkedin\.com|/videos?/)", re.I)  # pages she reads, not more players
 
 
@@ -102,24 +107,96 @@ def see_through(show: bool, over: bool, alt: bool, handed: bool, solid: bool) ->
     return (45, False) if over else (255, False)
 
 
-def her_processes() -> list:
-    """Her Chrome's processes, told apart from yours by her profile folder."""
+def _on_her_folder() -> tuple[list, list]:
+    """Chrome processes using her profile folder: (her window's, the ones you opened yourself). Hers is the Chrome
+    the app controls (--remote-debugging-pipe) and its helper processes; your Chrome everywhere else isn't touched."""
     import psutil
 
-    mine, marker = [], str(PROFILE).lower()
-    for p in psutil.process_iter(["name", "cmdline"]):
+    found, marker = [], str(PROFILE).lower()
+    for p in psutil.process_iter(["name", "cmdline", "ppid"]):
         with contextlib.suppress(Exception):
-            if (p.info["name"] or "").lower() == "chrome.exe" and marker in " ".join(p.info["cmdline"] or []).lower():
-                mine.append(p)
-    return mine
+            line = " ".join(p.info["cmdline"] or []).lower()
+            if (p.info["name"] or "").lower() == "chrome.exe" and marker in line:
+                found.append((p, line))
+    opened = {p.pid for p, line in found if "--type=" not in line and "--remote-debugging-pipe" not in line}  # by you
+    yours = [p for p, line in found if p.pid in opened or p.info["ppid"] in opened]
+    hers = [p for p, _ in found if p not in yours]  # her window's, and any helpers it left behind
+    return hers, yours
+
+
+def her_processes() -> list:
+    """Her window's Chrome processes (not a Chrome you opened on her folder)."""
+    return _on_her_folder()[0]
+
+
+def yours_open() -> bool:
+    """You have her Chrome open yourself (to sign her in, say), or are just opening it."""
+    return YOURS_FLAG.exists() or bool(_on_her_folder()[1])
+
+
+def _chrome_exe() -> str | None:
+    for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("LOCALAPPDATA")):
+        if base and (exe := os.path.join(base, "Google", "Chrome", "Application", "chrome.exe")) and os.path.exists(exe):
+            return exe
+    return None
+
+
+def _name_profile() -> None:
+    """Call her Chrome profile Juniper (shown in its window and on its taskbar button). Only while it's closed."""
+    for path, keys in ((PROFILE / "Default" / "Preferences", ("profile",)), (PROFILE / "Local State", ("profile", "info_cache", "Default"))):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            node = data
+            for k in keys:
+                node = node.setdefault(k, {})
+            if node.get("name") != "Juniper":
+                node.update(name="Juniper", using_default_name=False, is_using_default_name=False)
+                path.write_text(json.dumps(data), encoding="utf-8")
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def open_for_you(url: str = "https://accounts.google.com/") -> str:
+    """Open her Chrome folder as a normal Chrome window for you (not controlled by anything, so Google allows signing in).
+    Her window steps aside first and stays closed until you close this one. Returns what happened, to tell you."""
+    exe = _chrome_exe()
+    if not exe:
+        return "I couldn't find Google Chrome on this PC."
+    import subprocess
+
+    YOURS_FLAG.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        end = time.monotonic() + 20
+        while her_processes() and time.monotonic() < end:  # her session notices the flag and closes her window
+            time.sleep(0.5)
+        close_leftovers()  # still there: only her window's Chrome, never yours
+        end = time.monotonic() + 10
+        while her_processes() and time.monotonic() < end:  # all gone, or the new one finds the folder in use and quits
+            time.sleep(0.3)
+        time.sleep(1)
+        if not _on_her_folder()[1]:
+            PROFILE.mkdir(parents=True, exist_ok=True)
+            _name_profile()
+            _closed_cleanly()
+        subprocess.Popen([exe, f"--user-data-dir={PROFILE}", "--profile-directory=Default", "--no-first-run",
+                          "--no-default-browser-check", url])
+        time.sleep(3)
+    finally:
+        YOURS_FLAG.unlink(missing_ok=True)
+    log.info("her window: her Chrome opened for you")
+    return "Her Chrome is open for you. Sign in with the accounts you made for me; my window waits until you close it."
 
 
 def close_leftovers() -> int:
-    """Close her Chrome if it outlived the app (only hers: her profile is in its command line)."""
+    """Close her window's Chrome if it outlived the app (only hers: never a Chrome you opened, even on her folder)."""
+    import psutil
+
     left = her_processes()
     for p in left:
         with contextlib.suppress(Exception):
             p.kill()
+    with contextlib.suppress(Exception):
+        psutil.wait_procs(left, timeout=5)
     return len(left)
 
 
@@ -399,8 +476,11 @@ class Browser:
     def _launch(self) -> None:
         """Start her Chrome. Its one window is opened by Chrome itself, in the background: pages made through
         Playwright would come to the front, so none are."""
+        if yours_open():
+            raise Stopped("you have her Chrome open")
         close_leftovers()
         PROFILE.mkdir(parents=True, exist_ok=True)
+        _name_profile()
         _closed_cleanly()
         before = _user32.GetForegroundWindow()
         self.keeper.yours = self.keeper.yours or before
@@ -437,12 +517,32 @@ class Browser:
         close_leftovers()
 
     # -- helpers ------------------------------------------------------------------------------------------------------
-    def _go(self, url: str, wait: float = 2.0) -> None:
+    def _go(self, url: str, wait: float = 2.0, waits=(20, 60, 120)) -> None:
+        """Open a page. If the connection is down (or something on the network answers for the site, the certificate
+        errors), no error page stays up: she waits and tries again, then pauses the session to go on later."""
         self._wait_for_you()
         for extra in self._ctx.pages[1:]:  # one tab only
             with contextlib.suppress(Exception):
                 extra.close()
-        self.page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        for pause in (*waits, None):
+            try:
+                self.page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                break
+            except Exception as exc:
+                if not _OFFLINE.search(str(exc)):
+                    raise
+                with contextlib.suppress(Exception):
+                    self.page.goto("about:blank")
+                if pause is None:
+                    raise Stopped("the connection was down") from exc
+                log.info("her window: the connection is down (%s); trying again in %d s", str(exc).splitlines()[0][:70], pause)
+                end = time.monotonic() + pause
+                while time.monotonic() < end:
+                    if self.stop():
+                        raise Stopped("stopped")
+                    if YOURS_FLAG.exists():
+                        raise Stopped("you're opening her Chrome")
+                    time.sleep(1)
         self.page.wait_for_timeout(int(wait * 1000))
 
     def _wait_for_you(self) -> None:
@@ -456,6 +556,8 @@ class Browser:
         """Should she wait now? (yours, paused by you, a full-screen program in front, or the PC is busy.) Raises when stopped."""
         if self.stop():
             raise Stopped("stopped")
+        if YOURS_FLAG.exists():
+            raise Stopped("you're opening her Chrome")
         if self.keeper.handed:
             return True
         if self.keeper.too_big:
@@ -716,3 +818,11 @@ class Browser:
         final = self.page.evaluate(_PLAYER) or {}
         progress(final.get("t", last or start), watched)
         return {"position": float(final.get("t") or last or start), "watched": watched, "why": why}
+
+
+if __name__ == "__main__":  # the Juniper shortcut: python -m claude_voice.browsing --open [url]
+    import sys
+
+    if "--open" in sys.argv:
+        rest = sys.argv[sys.argv.index("--open") + 1:]
+        open_for_you(*rest[:1])

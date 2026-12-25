@@ -138,6 +138,53 @@ def decode_audio(data: bytes) -> np.ndarray:
 
 
 # -- jobs: one request from the phone ------------------------------------------------------------
+def voice_settings() -> dict:
+    """Her PC voice for the phone's Voice screen: the saved one and what can be picked."""
+    from . import voices
+    names = list(voices.PRESETS) if voices.kokoro_installed() else []
+    if voices.chatterbox_installed():
+        names.append(voices.CHATTERBOX)
+    return {"natural": bool(config.NATURAL_VOICE and names), "current": voices.current(), "presets": names,
+            "extras": [{"id": v, "label": voices.label(v)} for v in voices.EXTRAS]}
+
+
+def save_voice(a, got: dict) -> dict:
+    """Save a voice picked on the phone (same checks as the Voice window), heard from her next sentence."""
+    from . import voices
+    if not isinstance(got, dict) or got.get("preset") not in voices.PRESETS and got.get("preset") != voices.CHATTERBOX:
+        return {"error": "unknown voice"}
+    lim = {"amount": (0, 1), "pitch": (-6, 10), "size": (0.85, 1.25), "speed": (0.7, 1.4)}  # as in the Voice window
+    voice = {"preset": got["preset"], "extra": got.get("extra") if got.get("extra") in voices.EXTRAS else ""}
+    for k, (lo, hi) in lim.items():
+        v = got.get(k)
+        voice[k] = round(min(hi, max(lo, float(v))), 2) if isinstance(v, (int, float)) else voices.preset(got["preset"])[k]
+    config.save_setting("voice", voice)
+    if a is not None and getattr(a, "speaker", None) is not None:
+        a.speaker.set_voice(voices.current())
+    return voice_settings()
+
+
+def natural_wav(a, text: str) -> bytes | None:
+    """The sentence in her own offline voice, as WAV; None when that voice isn't running."""
+    import io
+    import wave
+    nat = getattr(getattr(a, "speaker", None), "natural", None)
+    got = nat.speak(text) if nat is not None and text.strip() else None
+    try:
+        pcm = got.get(timeout=30) if got else None
+    except Exception:
+        pcm = None
+    if not pcm:
+        return None
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
 class Job:
     def __init__(self, heard: str) -> None:
         self.id = uuid.uuid4().hex
@@ -309,10 +356,15 @@ class PhoneServer:
                 if path == "/api/screen":
                     from .screen import screenshot_jpeg
                     return self._send(200, screenshot_jpeg(max_width=1280, quality=60), "image/jpeg")
+                if path == "/api/voice_settings":
+                    return self._json(voice_settings())
                 if path == "/api/tts":
                     from .speech import synthesize
-                    text = parse_qs(urlparse(self.path).query).get("text", [""])[0][:1500]
+                    q = parse_qs(urlparse(self.path).query)
+                    text = q.get("text", [""])[0][:1500]
                     try:
+                        if q.get("pc") == ["1"] and (wav := natural_wav(a, text)):
+                            return self._send(200, wav, "audio/wav")
                         return self._send(200, synthesize(text, config.VOICE, config.VOICE_RATE), "audio/mpeg")
                     except Exception as exc:
                         return self._json({"error": str(exc)}, 502)
@@ -357,6 +409,8 @@ class PhoneServer:
                             return self._json({"error": "no such job"}, 404)
                         job.answer(bool(json.loads(self._body(1000) or b"{}").get("yes")))
                         return self._json({"ok": True})
+                    if path == "/api/voice_settings":
+                        return self._json(save_voice(a, json.loads(self._body(5000) or b"{}")))
                     if path == "/api/reset" and a is not None:
                         a.brain.reset()
                         return self._json({"ok": True})

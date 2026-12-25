@@ -1,5 +1,6 @@
 """The written chat and the permission model: answers in writing, notes while you're busy, a yes only when it matters."""
 
+import json
 import threading
 import time
 
@@ -27,7 +28,10 @@ def test_history_is_kept_and_picks_up_where_you_left_off(tmp):
     assert ChatLog(tmp / "none.json").context() == ""
     for i in range(400):
         log.add("you", f"line {i}")
-    assert len(ChatLog(tmp / "chat.json").items) == 300
+    kept = ChatLog(tmp / "chat.json").items
+    archived = [json.loads(x) for f in (tmp / "chat_archive").glob("*.jsonl") for x in f.read_text(encoding="utf-8").splitlines()]
+    assert 200 <= len(kept) <= 300 and len(kept) + len(archived) == 404  # the oldest moved to the archive, none lost
+    assert not any("hunter2" in m["text"] for m in archived) and any("password or code" in m["text"] for m in archived)
 
 
 def test_replies_are_written_and_questions_need_a_click(tmp):

@@ -5,6 +5,56 @@ state before the work of 20 December 2026 and `before-person` the one before the
 `before-autonomy` is the one before her own projects. She can propose changes to a few files of the app, which the
 user applies; she can't change her permissions or this file.
 
+## Desktop Juniper: physics and the screen's edges (app.py)
+- The phone's physics, on the PC: a throw is the mouse's real speed over its last tenth of a second (stop before letting go and she's put down, not thrown); a little air drag, a top falling speed, small bounces after hard landings and a skid along the floor (off the end of a window, she falls). Edges: a hard throw splats her on a side of the screen (she clings, slides, pushes off), the top of the screen bonks her head. Climbing: now and then she walks to a side of the screen and climbs it, has a look round and leaps off, or goes all the way up and hand over hand along the top before dropping; and she can climb the side of the window you're using (one that reaches down to the taskbar) and step onto its top, letting go if you move, hide or minimise it.
+- Kept from tangling: being picked up ends any climb; anything she's needed for (listening, thinking, talking, acting) brings her down first; "come here" and her own hop-onto-a-window get her off the wall first; dance or sleep asked for up there happens once she lands; theater mode, going into the app window and the room corner all reset or skip climbing; she only climbs from the taskbar, never from a seat or in the room. Tests: tests/test_edges.py (12, on a pretend screen and clock; no windows touched). Needs a restart of JuniperAI to take effect.
+
+## Android app (android/)
+- Phone Juniper: better physics, the screen's edges, a size bar. Throws use the finger's real speed (VelocityTracker); a little air drag, a top falling speed, small bounces after hard landings and a skid along the floor. The screen's edges are now things to meet: hard throws splat her against a side (she clings, slides, pushes off), the top under the status bar bonks her head, and now and then she climbs a side edge on her own, has a look round and leaps off, or climbs to the top and goes hand over hand along it before dropping. Fixed the overlay shiver: the window moved and the picture inside it was redrawn separately, so they could land a frame apart; the window now moves in whole pixels with the picture fixed inside it, and resizes less often. Small / Medium / Large became a "Her size" bar (50%–200%, live while dragging; sizes snap to half pixels so she stays crisp). Checked by simulating her logic on the PC (climb, hang, drop, wall throw, dizzy) and on BlueStacks (wall throw, ceiling bonk, a climb and leap, the size bar), no crashes.
+- Juniper on the phone is now the same critter as on the PC, at 30 frames a second: `Rig.java` ports the spring rig and 32-bit look (rig.py, sprites.py, pixel32), `Critter.java` ports her behaviour (walking with the rig's own walk cycle and lean, idle acts, props, fidgets, blinks, glances, picked up / thrown / dizzy / sulking, talk-think-listen with the PC's expressions). The overlay window now covers only her and what she holds, so it doesn't block taps. The app's header, Juniper tab and chat welcome show her live too. Tested on BlueStacks: about 30 fps while dragged, 90% of frames drawn in 6 ms or less, no crashes.
+
+- Tested on BlueStacks (Android 9): pairing, chat, Yes/No questions, voice settings and Hear it, the floating Juniper (walk, drag, tap, Hide her) and the Claude tab all work. Fixed there: her pictures were missing (aapt2 on Windows stored asset paths with backslashes; assets now go in with jar), tab labels sat left of their icons, button bottoms were cut off, Send did nothing while she was still reading a reply (it now queues), "Hide her" came back when the app was reopened (it now switches her off), and Hear it with no phone voice installed now says so.
+- JuniperAI.apk: a native Android app (no web page inside; ~80 KB), built by android/build.sh with the Android SDK alone.
+  - Chat: through your PC (same Claude, memory and PC tasks); her Yes/No questions as buttons; the mic button.
+    Long-press a message: copy, ask Claude about it, read aloud. Her own-time watching stays on the PC.
+  - Claude tab: your Claude account inside the app (claude.ai, signed in once with email; Google/Apple sign-in
+    can't work inside apps). No bridge to the app or PC; only claude.ai/Anthropic pages open there. "Send selected
+    text to Juniper" and "Open in the Claude app" buttons.
+  - Claude app: hand-off buttons (offline banner, long-press Send, message menu) put your text into the real Claude
+    app (or the Claude tab if it isn't installed); "Share → Send to Juniper" from the Claude app or anywhere fills the chat box.
+  - Juniper over other apps (overlay permission): walks, sits, naps, dances; drag her, tap to open; size, wander;
+    hidden from the notification; pauses with the screen off.
+  - Voice: her PC voice (preset, mix-in, pitch, size, speed, Hear it in her real voice), the phone's Android voices,
+    and which one reads replies (or off).
+  - Pairs with the 6-digit code from "Connect phone…" and then trusts only that PC's certificate.
+- Phone server: /api/voice_settings and /api/tts?pc=1 (her offline voice as WAV).
+
+## 23 December 2026: more window sessions, about 40% fewer tokens each
+
+Tag `before-cheapwatch` is the state before.
+- "How much she watches": A little 4, Normal 8, A lot 12 sessions a day (15 minutes of watching each); default 8.
+  While you're using the PC, a random 15 to 30 minutes between sessions (drawn anew after each); while you're
+  away (5 minutes without input, or locked), no wait at all. A paused session resumes after 3 minutes when you're away.
+- A session paused (the connection was down, or you opened her Chrome) no longer uses up one of the day's; it goes on
+  ten minutes later.
+- The one Claude run after a session is smaller: the transcript and pages are cut down here to their start and the
+  passages that share words with her question (4,500 and 2,500 characters, was 9,000 and 4,500), two smaller
+  pictures when there's a transcript (four without), a shorter description and an 80 to 180 word note. Measured on a
+  sample session: about 4,200 input tokens instead of 7,000.
+
+## 23 December 2026: her Chrome you can sign in; chat fixes; network errors pause her window
+
+Tags `before-chatfix`, `before-chatfull`, `before-herchrome` are the states before each.
+- Chat: new messages didn't show once the history held 300 (the windows counted by length). Now by a running total;
+  past 300 the oldest 100 go to chat_archive/<year-month>.jsonl (passwords and codes blanked). And a share she
+  brought up no longer crashes the next message; a failure while answering is noted instead of silencing her.
+- "Open her Chrome (sign her in)…" in her menu, and a "Juniper (Chrome)" desktop shortcut: her_browser opened as a
+  normal Chrome nothing controls (Google refuses sign-in to a controlled one), named Juniper. Her window steps aside
+  and doesn't start (or use up a session) until you close it; her Chrome and yours on that folder are told apart, and
+  yours is never closed. Chrome 136+ won't let a program drive a profile in your own Chrome folder, so she isn't there.
+- Her window: on a connection or certificate error it shows a blank page, tries again after 20 s, 1 and 2 min, then
+  pauses the session to go on later.
+
 ## 23 December 2026: no both-hands gestures (zoom, rotate)
 
 Tag `before-nozoom` is the state before. Removed, as asked: both hands pinching no longer zoom (pulled apart/together)

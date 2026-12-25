@@ -529,6 +529,8 @@ class Mascot:
         self.size_win = None
         if "phone" in actions:
             self.menu.add_command(label="Connect phone…", command=actions["phone"])
+        if "her_chrome" in actions:
+            self.menu.add_command(label="Open her Chrome (sign her in)…", command=actions["her_chrome"])
         if "backups" in actions:
             self.menu.add_cascade(label="Memory backups", menu=actions["backups"](self.menu))
         self.menu.add_command(label="New conversation", command=actions["reset"])
@@ -562,7 +564,16 @@ class Mascot:
         self.walked = 0.0  # pixels walked in this frame
         self.held_at = (self.x, self.y)
         self.bubble_off: float | None = None  # the bubble's height above the feet, eased
-        self.mode = "ground"  # ground, crouch (about to jump), air, held
+        self.mode = "ground"  # ground, crouch (about to jump), air, held, wall (on a side edge), hang (from the top)
+        # the screen's edges: splats and bumps, climbing a side (the screen's or a window's), hanging from the top
+        self.climb: dict | None = None  # {"kind": "screen"/"window", "to": y, "top": bool, "hwnd", "edge"} while climbing
+        self.wall_side, self.wall_until, self.hang_until = 1, 0.0, 0.0
+        self.bump_t = self.bonk_t = -9.0
+        self.skid_v = self.impact = 0.0
+        self.bounces = 0
+        self.climb_hwnd = None  # the window she's walking over to climb
+        self.after_land = ""  # a trick asked for while she was up a wall or in the air
+        self.trail: deque = deque(maxlen=12)  # (time, x, y) while held: how fast the mouse really threw her
         self.launch = None  # (vx, vy, target) used when the crouch ends
         self.crouch_t = 0.0
         self.platform = None  # hwnd we stand on, None = taskbar
@@ -741,8 +752,23 @@ class Mascot:
         else:
             self.trick("come")
 
+    def get_down(self) -> bool:
+        """Off a wall or the top of the screen, so whatever comes next starts from the air. True if she was up there."""
+        if self.mode == "wall":
+            self._leap(-self.wall_side)
+            return True
+        if self.mode == "hang":
+            self._let_go(self.facing * 0.5 * self.sf)
+            return True
+        return False
+
     def trick(self, name: str) -> None:
         now = time.monotonic()
+        if name in ("dance", "sleep") and (self.get_down() or self.mode == "air"):
+            self.after_land = name  # once she's down
+            self.last_event = now
+            return
+        self.get_down()
         if name == "dance":
             self._set_activity("dance", 5)
         elif name == "sleep":
@@ -780,6 +806,7 @@ class Mascot:
         self.drag_v = (0.0, 0.0)
         self.held_at = (self.x, self.y)
         self.held_moved = False
+        self.trail.clear()
 
     def _drag(self, e) -> None:
         if not self.grab:
@@ -791,17 +818,22 @@ class Mascot:
         if self.mode != "held":
             self._wake()
         self.mode = "held"
+        self.climb, self.skid_v = None, 0.0
         self.x, self.y = e.x_root - ox, e.y_root - oy
         self.platform = None
+        self.trail.append((time.perf_counter(), self.x, self.y))
 
     def _release(self, e) -> None:
         self.last_touch = time.monotonic()
         if self.mode == "held":
-            self.throws = [t for t in self.throws if self.last_touch - t < 40] + [self.last_touch]
+            vx, vy = self._throw_speed()
             lim = 30 * self.sf
-            self.vx = max(-lim, min(lim, self.drag_v[0]))
-            self.vy = max(-lim, min(lim, self.drag_v[1]))
-            self.mode = "air"
+            self.vx = max(-lim, min(lim, vx))
+            self.vy = max(-lim, min(lim, vy))
+            self.drag_v = (self.vx, self.vy)
+            if math.hypot(self.vx, self.vy) > 6 * self.sf:  # a throw, not just being put down
+                self.throws = [t for t in self.throws if self.last_touch - t < 40] + [self.last_touch]
+            self.mode, self.bounces, self.impact = "air", 0, 0.0
             self.jump_target = None
         elif self.grab and self.astate == "speaking" and "hush" in self.actions:
             self.actions["hush"]()  # a click while it talks: it stops and listens
@@ -812,6 +844,19 @@ class Mascot:
             self.say(random.choice(["Hi!", "Hehe", "♥", "Need anything?", "That tickles!", "Boop!", "Yes?"]), 2)
             self._hop(6)
         self.grab = None
+        self.trail.clear()
+
+    def _throw_speed(self) -> tuple[float, float]:
+        """The mouse's speed over its last tenth of a second (pixels per 1/30 s), or none if it had stopped:
+        the throw she gets is the one you made, not a frame-rate average."""
+        now = time.perf_counter()
+        pts = [p for p in self.trail if now - p[0] < 0.1]
+        if len(pts) < 2 or now - pts[-1][0] > 0.06:
+            return 0.0, 0.0
+        span = pts[-1][0] - pts[0][0]
+        if span < 0.008:
+            return self.drag_v
+        return (pts[-1][1] - pts[0][1]) / span / 30, (pts[-1][2] - pts[0][2]) / span / 30
 
     # -- main loop -------------------------------------------------------------------------------------
     def _every(self, name: str, seconds: float) -> bool:
@@ -911,6 +956,10 @@ class Mascot:
                 self._ground(now, cx, cy)
             elif self.mode == "air":
                 self._air(now)
+            elif self.mode == "wall":
+                self._wall(now)
+            elif self.mode == "hang":
+                self._hang(now)
         self._render(now, cx, cy)
         self._place()
         if self._every("camera", 0.03):
@@ -1166,6 +1215,7 @@ class Mascot:
             self.theater = theater
             if theater:  # pop down into the bottom corner and watch along
                 self.platform, self.mode, self.vx, self.vy = None, "ground", 0.0, 0.0
+                self.climb, self.skid_v = None, 0.0
                 self.x = self.screen_wh[0] - 70 * self.sf
                 self._set_activity("watch", 1e9)
                 self.say(random.choice(["Ooh, what are we watching?", "Movie time!", "Mind if I watch too?"]), 3)
@@ -1266,6 +1316,18 @@ class Mascot:
             self.lift += ((self.seat[1] if seated else 0.0) - self.lift) * (1 - math.exp(-12 * self.dt))
             self.y = self.wa[3] - (self.lift if self.lift > 0.5 else 0.0)
             lo, hi = self.wa[0] + self.half, self.wa[2] - self.half
+        if self.skid_v and self.mode == "ground":  # sliding to a stop after a throw
+            self.x += self.skid_v * self.k
+            self.skid_v *= 0.8 ** self.k
+            if abs(self.skid_v) < 0.3 * self.sf:
+                self.skid_v = 0.0
+            if not lo <= self.x <= hi:
+                if self.platform is not None:  # off the end of the window she was on
+                    v, self.skid_v = self.skid_v, 0.0
+                    self._fall()
+                    self.vx = v
+                    return
+                self.skid_v, self.bump_t = 0.0, now
         self.x = min(max(self.x, lo), hi)
 
         if self.jump_after_action and now > self.jump_after_action:
@@ -1306,6 +1368,13 @@ class Mascot:
                         front = self.panels.front if self.panels else None
                         self.facing = _sign(front.centre()[0] - self.x) if front else self.facing
                         self._set_activity("idle", random.uniform(5, 8))
+                    elif nxt == "climb":
+                        if not self._start_climb("screen"):
+                            self._set_activity("idle", 2)
+                    elif nxt == "wclimb":
+                        hwnd, self.climb_hwnd = self.climb_hwnd, None
+                        if not self._start_climb("window", hwnd) and not self._jump_to(hwnd):
+                            self._set_activity("idle", 2)
                     elif nxt == "edgepeek":
                         self.facing = -1 if self.x - lo < hi - self.x else 1
                         self._set_activity("edgepeek", 3)
@@ -1398,6 +1467,11 @@ class Mascot:
             options["window"] = 2
         if self.platform is not None:
             options["down"] = 1.2
+        if self.platform is None and not self.in_room and not self.theater and self.lift < 0.5:
+            options["climb"] = 0.5 * energy  # up the side of the screen
+            r = window_rect(self.last_fg) if fg_ok and self.last_fg != self.platform else None
+            if r and r[3] >= self.wa[3] - 30 * self.sf:  # a window that comes down to the taskbar: up its side
+                options["wclimb"] = 1.0 * energy
         for act in self.recent_acts:  # not the same things over and over
             if act in options and act not in ("idle", "room"):
                 options[act] *= 0.25
@@ -1411,7 +1485,20 @@ class Mascot:
         if choice == "room":
             if self._visit(random.choices(list(weigh), list(weigh.values()))[0]):
                 return
-        if choice in ("window", "down", "room"):
+        if choice == "wclimb":
+            r = window_rect(self.last_fg)
+            feet = [x for x in ((r[0] - self.half) if r else None, (r[2] + self.half) if r else None)
+                    if x is not None and lo <= x <= hi]
+            if feet:
+                self.target_x, self.after_walk, self.trip_at = min(feet, key=lambda x: abs(x - self.x)), "wclimb", 0.0
+                self.climb_hwnd = self.last_fg
+                choice = "walk"
+            elif self._jump_to(self.last_fg):
+                return
+        if choice == "climb":  # walk to the nearer side first
+            self.target_x, self.after_walk, self.trip_at = (lo if self.x - lo < hi - self.x else hi), "climb", 0.0
+            choice = "walk"
+        if choice in ("window", "down", "room", "wclimb"):
             choice = "idle"
         if choice == "walk":
             self.target_x = random.uniform(lo, hi)
@@ -1496,12 +1583,20 @@ class Mascot:
     def _air(self, now: float) -> None:
         prev = self.y
         k = self.k
+        self.vx *= 0.992 ** k  # a little air resistance: long throws curve down instead of floating
         self.x += self.vx * k
         self.y += self.vy * k + self.g * k * k / 2  # exact, so a jump lands the same at any frame rate
-        self.vy += self.g * k
+        self.vy = min(self.vy + self.g * k, 28 * self.sf)  # falling speed tops out
         if self.x < self.wa[0] + self.half or self.x > self.wa[2] - self.half:
-            self.x = min(max(self.x, self.wa[0] + self.half), self.wa[2] - self.half)
-            self.vx = -self.vx * 0.5
+            self._hit_wall(-1 if self.x < self.wa[0] + self.half else 1, now)
+            if self.mode != "air":
+                return
+        if self.vy < 0 and self.y < self._head_y():  # head against the top of the screen
+            self.y = self._head_y()
+            if -self.vy > 9 * self.sf:
+                self.bonk_t, self.impact = now, max(self.impact, -self.vy)
+                self._wake(0.6)
+            self.vy = -self.vy * 0.3
         if self.vy > 0:
             for hwnd in {self.jump_target, self.last_fg} - {None, self.ignore}:
                 p = self._platform(hwnd)
@@ -1513,8 +1608,136 @@ class Mascot:
         if self.y > self.screen_wh[1] + 200:  # fell off somewhere strange: respawn
             self.x, self.y = float(self.wa[2] - 160 * self.sf), float(self.wa[1])
 
+    # -- the screen's edges ------------------------------------------------------------------------
+    def _head_y(self) -> float:
+        """Feet line when her head touches the top of the screen."""
+        return self.wa[1] + 9.5 * self.S
+
+    def _hang_y(self) -> float:
+        """Feet line when her raised hands hold the top of the screen."""
+        return self.wa[1] + 13 * self.S
+
+    def _hit_wall(self, side: int, now: float) -> None:
+        """She reaches the left (-1) or right (1) side of the screen in the air: a hard throw splats her
+        against it (she clings, slides a little, pushes off); anything softer bounces off."""
+        self.x = self.wa[0] + self.half if side < 0 else self.wa[2] - self.half
+        speed = abs(self.vx)
+        if speed > 11 * self.sf and self.y < self.wa[3] - 6 * self.S and not self.theater:
+            self.mode, self.wall_side, self.wall_until, self.climb = "wall", side, now + 0.7, None
+            self.impact = max(self.impact, speed)
+            self.vx, self.vy = 0.0, min(self.vy, 0.0) * 0.2
+            self.bump_t = now
+            self.jump_target = None
+            self._wake(1)
+            return
+        if speed > 4 * self.sf:
+            self.bump_t = now
+        self.vx = -self.vx * 0.45
+
+    def _leap(self, direction: int) -> None:
+        """Push off a side edge (or let go of the top) into the air."""
+        self.mode, self.climb = "air", None
+        self.vx, self.vy = direction * random.uniform(2.5, 4.5) * self.sf, -random.uniform(3, 6) * self.sf
+        self.bounces, self.impact, self.jump_target, self.ignore = 0, 0.0, None, None
+        self.facing = direction or self.facing
+
+    def _let_go(self, vx: float = 0.0) -> None:
+        self.mode, self.climb, self.vx, self.vy = "air", None, vx, 0.0
+        self.bounces, self.impact, self.jump_target, self.ignore = 0, 0.0, None, None
+
+    def _wall(self, now: float) -> None:
+        """On a side edge: splatted there, or climbing it on purpose (the screen's side, or a window's)."""
+        c = self.climb
+        self.facing = self.wall_side
+        if c is None:  # splatted: peel off slowly, then push away
+            self.x = self.wa[0] + self.half if self.wall_side < 0 else self.wa[2] - self.half
+            if now < self.wall_until:
+                self.y = min(self.wa[3], self.y + 0.4 * self.sf * self.k)
+            else:
+                self._leap(-self.wall_side)
+            return
+        if self.astate != "idle":  # she's needed: down she comes
+            return self._leap(-self.wall_side)
+        if c["kind"] == "window":  # the window must still be there, unmoved, for her to hold on to
+            r = window_rect(c["hwnd"])
+            if not r or not user32.IsWindowVisible(c["hwnd"]) or user32.IsIconic(c["hwnd"]) \
+                    or abs((r[0] if self.wall_side > 0 else r[2]) - c["edge"]) > 3:
+                return self._let_go()
+            c["to"] = r[1]
+            self.x = c["edge"] - self.wall_side * self.half
+        else:
+            self.x = self.wa[0] + self.half if self.wall_side < 0 else self.wa[2] - self.half
+        top = self._hang_y() if c["top"] else c["to"]
+        if self.y > top + 0.5:
+            self.walked = min(self.y - top, 4 * self.sf * self.k)
+            self.y -= self.walked
+            return
+        if c["kind"] == "window":  # over the top and onto it
+            p = self._platform(c["hwnd"])
+            step = self.x + self.wall_side * self.half * 2.2
+            if p is None or not self._visible(c["hwnd"], step, p[1]):
+                return self._leap(-self.wall_side)
+            self.x, self.y = step, float(p[1])
+            self.mode, self.platform, self.plat_prev, self.climb = "ground", c["hwnd"], p, None
+            self.land_t = now
+            self._set_activity("lookaround", 2.4)
+            return
+        if c["top"]:  # at the top of the screen: hold on and go along it hand over hand
+            self.mode, self.hang_until = "hang", now + random.uniform(2.5, 5)
+            self.facing = -self.wall_side
+            return
+        if not self.wall_until:
+            self.wall_until = now + random.uniform(0.8, 2)  # a look round from up here
+        elif now > self.wall_until:
+            self._leap(-self.wall_side)
+
+    def _hang(self, now: float) -> None:
+        self.y = self._hang_y()
+        step = self.facing * 0.9 * self.sf * self.k
+        lo, hi = self.wa[0] + self.half, self.wa[2] - self.half
+        if not lo <= self.x + step <= hi:
+            self.facing = -self.facing
+        else:
+            self.x += step
+            self.walked = step
+        if now > self.hang_until or self.astate != "idle":
+            self._let_go(self.facing * 0.5 * self.sf)
+
+    def _start_climb(self, kind: str, hwnd=None) -> bool:
+        """At the foot of an edge: up she goes. A window's side only while it's still there and in front."""
+        side = -1 if self.x - self.wa[0] < self.wa[2] - self.x else 1
+        c = {"kind": kind, "top": False, "to": 0.0, "hwnd": hwnd, "edge": 0.0}
+        if kind == "window":
+            r = window_rect(hwnd)
+            if not r or self._platform(hwnd) is None or hwnd != self.last_fg:
+                return False
+            if abs(self.x - (r[0] - self.half)) < abs(self.x - (r[2] + self.half)):
+                side, c["edge"] = 1, r[0]  # its left side: she's to the left of it, the edge on her right
+            else:
+                side, c["edge"] = -1, r[2]
+            c["to"] = r[1]
+        else:
+            room = self.wa[3] - self._hang_y()
+            c["top"] = random.random() < 0.4 and room > 20 * self.S
+            c["to"] = self.wa[3] - random.uniform(0.25, 0.55) * max(0.0, room)
+        self.mode, self.wall_side, self.wall_until, self.climb = "wall", side, 0.0, c
+        self.platform, self.skid_v = None, 0.0
+        self._set_activity("climb", 120)  # (what the phone and the room see; the wall itself decides when it ends)
+        self._wake(1)
+        return True
+
     def _land(self, hwnd, p, now: float) -> None:
-        hard = self.vy > 14 * self.sf
+        self.impact = max(self.impact, self.vy)
+        if self.vy > 9 * self.sf and self.bounces < 2 and self.activity != "bounce" and not self.theater:
+            self.bounces += 1  # a hard landing bounces a little before she settles
+            self.y = p[1] if p else self.wa[3]
+            self.vy = -self.vy * (0.32 if self.bounces == 1 else 0.2)
+            self.vx *= 0.7
+            self.jump_target, self.ignore = hwnd, None  # come down on the same thing again
+            self.land_t = now
+            return
+        hard = self.impact > 14 * self.sf or now - self.bonk_t < 1.5
+        self.skid_v = self.vx * 0.8 if abs(self.vx) > 1.5 * self.sf else 0.0  # carried on along the floor
         self.mode, self.vx, self.vy = "ground", 0.0, 0.0
         self.platform, self.plat_prev = hwnd, p
         self.y = p[1] if p else self.wa[3]
@@ -1524,7 +1747,7 @@ class Mascot:
             self.startle_until = now + 0.6
         if self.activity == "bounce" and self.hops_left > 0:
             return
-        thrown = [t for t in self.throws if now - t < 3]
+        thrown = [t for t in self.throws if now - t < 5]  # a stop on a wall makes a throw take longer
         if thrown and (hard or abs(self.drag_v[0]) > 12 * self.sf):
             self.throws = [t for t in self.throws if now - t < 40]
             if len(self.throws) >= 3:
@@ -1538,6 +1761,9 @@ class Mascot:
                 self.say(persona.pick(persona.THROWN), 2)
             return
         self._set_activity("idle", random.uniform(0.8, 2))
+        if self.after_land:
+            name, self.after_land = self.after_land, ""
+            self.trick(name)
 
     # -- drawing -----------------------------------------------------------------
     def _gaze(self, now: float, cx: int, cy: int) -> tuple[int, int]:
@@ -1585,8 +1811,25 @@ class Mascot:
                 f.update(arms="up" if self.vy < 6 * self.sf else "shrug", legs="dangle", look=_sign(self.vx) or f["look"])
             if self.vy > 18 * self.sf:
                 f.update(eyes="wide", mouth="open")
+        elif self.mode == "wall":
+            f.update(look=self.wall_side, look_y=0)
+            if self.climb is None:  # splat
+                on = now - self.bump_t
+                f.update(body="squash" if on < 0.25 else "normal", arms="up", legs="dangle",
+                         eyes="x" if on < 0.45 else "wide", mouth="wobble")
+            elif self.walked:  # hand over hand up the edge
+                beat = int(now * 5) % 2
+                f.update(arms=("flail1", "flail2")[beat], legs=("walk1", "walk2")[beat], body="tall", mouth="small")
+            else:  # holding on, having a look round
+                f.update(arms="wave", legs="dangle", look=-self.wall_side, mouth="smile", bob=breathe)
+        elif self.mode == "hang":
+            f.update(arms="up", body="tall", look=self.facing, look_y=0, mouth="grin",
+                     legs="jump" if self.walked and int(now * 4) % 2 == 0 else "dangle",
+                     eyes="wide" if now > self.hang_until - 0.6 else "happy")
         elif now - self.land_t < 0.14:
             f.update(body="squash", arms="out", bob=1)
+        elif self.skid_v:  # sliding along the floor
+            f.update(arms="out", legs="stand", eyes="wide", mouth="small", look=_sign(self.skid_v))
         elif self.astate == "listening":
             # attentive: eyes on you, head tipped to one side, a small nod now and then
             f.update(eyes="wide", look=0, look_y=1 if now % 5 < .35 else 0, arms="down", bob=breathe,
@@ -1718,6 +1961,10 @@ class Mascot:
                 f.update(eyes="happy", mouth="smile", arms=("up", "wave2")[int(now * 6) % 2])
             elif now < self.startle_until:
                 f.update(eyes="wide", mouth="small")
+        if now - self.bump_t < 0.3 and self.mode != "wall":  # ow, the edge
+            f.update(eyes="closed", mouth="wobble")
+        if now - self.bonk_t < 0.5:  # ow, the top
+            f.update(eyes="x", mouth="open")
         if f["eyes"] in ("open", "half"):
             if now > self.blink_at:
                 self.blink_until, self.blink_at = now + 0.12, now + random.uniform(2.5, 6)
@@ -1746,10 +1993,16 @@ class Mascot:
             jog = self.mode == "ground" and self.astate == "acting"  # busy: jogging on the spot
             if jog:
                 f.update(legs="stand", bob=0)
-            speed = self.drag_v[0] if self.mode == "held" else self.vx if self.mode == "air" else 0.0
-            lean = max(-0.25, min(0.25, speed * 0.018 / self.sf)) + self.walked / self.k * 0.03 / self.sf \
-                + f.get("tilt", 0.0)
-            self.rig.update(f, self.dt, 7 * self.dt if jog else self.walked / self.S, jog or bool(self.walked), lean)
+            speed = self.drag_v[0] if self.mode == "held" else self.vx if self.mode == "air" else \
+                -self.skid_v * 0.6 if self.mode == "ground" else 0.0
+            lean = max(-0.25, min(0.25, speed * 0.018 / self.sf)) + f.get("tilt", 0.0)
+            stepping = bool(self.walked) and self.mode in ("ground", "hang")  # climbing has its own arms and legs
+            if stepping:
+                lean += self.walked / self.k * 0.03 / self.sf
+            if self.mode == "wall":
+                lean += self.wall_side * 0.1  # leaning into the edge
+            self.rig.update(f, self.dt, 7 * self.dt if jog else self.walked / self.S if stepping else 0.0,
+                            jog or stepping, lean)
             return
         key = (f["eyes"], f["look"], f["mouth"], f["arms"], f["legs"], f["bob"], f["body"], f["look_y"],
                f.get("blush", False), f["prop"], f["pframe"])
@@ -1788,6 +2041,10 @@ class Mascot:
             return "jumping", not right  # the jump pose leaps to the right
         if self.mode == "crouch":
             return "determined", False
+        if self.mode == "wall":
+            return ("shocked" if self.climb is None else "determined"), self.wall_side < 0
+        if self.mode == "hang":
+            return "waving", not right
         if now < self.dizzy_until:
             return "dizzy", False
         if now < self.annoyed_until and self.astate == "idle":
@@ -2206,11 +2463,13 @@ class Mascot:
             if self.room_view:
                 self.room_view.hide()
             self.mode, self.vx, self.vy, self.platform = "ground", 0.0, 0.0, None
+            self.climb, self.skid_v = None, 0.0
             if self.activity in ("walk", "chase", "watch"):
                 self._set_activity("idle", 2)
         else:
             self.house_said, self.house_spot = ("", 0.0), ""
             self.mode, self.platform, self.vx, self.vy = "ground", None, 0.0, 0.0
+            self.climb, self.skid_v = None, 0.0
             self.y = float(self.wa[3])
             if not self.hidden:
                 self.root.deiconify()
@@ -2276,7 +2535,7 @@ def pairing_window(root: tk.Tk, phone) -> None:
     win.configure(bg=bg)
     win.attributes("-topmost", True)
     win.resizable(False, False)
-    tk.Label(win, text="1. On your phone, open Safari or Chrome and go to", bg=bg, fg=fg,
+    tk.Label(win, text="1. On your phone, open the JuniperAI app (Android), or Safari or Chrome, and use", bg=bg, fg=fg,
              font=("Segoe UI", 10)).pack(padx=24, pady=(18, 2), anchor="w")
     tk.Label(win, text=phone.address, bg=bg, fg=accent, font=("Consolas", 16, "bold")).pack(padx=24, anchor="w")
     tk.Label(win, text="   It warns the connection isn't private: expected, this PC made its own certificate.\n"
@@ -2664,6 +2923,20 @@ def main() -> int:
             var.set(bool(config.setting(k, k == "her_window")))
         mascot.say(text, 3)
 
+    def her_chrome() -> None:
+        """Her Chrome folder, opened as a normal Chrome for you: sign her in to the accounts you made for her."""
+        from .browsing import open_for_you
+
+        mascot.say("Opening my Chrome for you. My window steps aside first.", 4)
+
+        def run() -> None:
+            try:
+                emit("note", open_for_you())
+            except Exception as exc:
+                log.exception("Opening her Chrome failed")
+                emit("note", f"I couldn't open my Chrome: {exc}")
+        threading.Thread(target=run, name="her-chrome", daemon=True).start()
+
     def explore() -> None:
         if (a := holder.get("a")):
             a.explore_now()
@@ -2800,12 +3073,12 @@ def main() -> int:
         a, text = holder.get("a"), box.get("text")
         if a is None or text is None or not text.winfo_exists():
             return
-        items = a.chat.items
-        if box["shown"] > len(items):
-            box["shown"] = 0
+        new, total, redraw = a.chat.since(box["shown"])  # by total: a full history's length stops changing
+        if redraw:
+            box["day"] = ""
             text.configure(state="normal")
             text.delete("1.0", "end")
-        new, box["shown"] = items[box["shown"]:], len(items)
+        box["shown"] = total
         text.configure(state="normal")
         if (old := text.tag_ranges("live")):  # what she was writing gives way to the finished line
             text.delete(old[0], old[-1])
@@ -2829,6 +3102,7 @@ def main() -> int:
         a.chat.unread = 0 if box["win"].winfo_viewable() else a.chat.unread
         for b in box["asks"].winfo_children():
             b.destroy()
+        items = a.chat.items
         if items and items[-1]["who"] == "you":  # answered, timed out or moved on: no stale buttons
             box["ask"] = None
         if (ask := box.get("ask")) is not None:
@@ -2947,7 +3221,7 @@ def main() -> int:
     mascot = Mascot(root, scale, {"listen": listen, "listening": toggle_listening, "phone": show_phone,
                                   "hub": lambda: hub.show(), "compact": lambda: show_compact_chat(),
                                   "type": show_type_box, "documents": documents_menu, "backups": backups_menu, "voice": show_voice,
-                                  "gestures": toggle_gestures, "reset": reset, "quit": goodbye,
+                                  "gestures": toggle_gestures, "reset": reset, "quit": goodbye, "her_chrome": her_chrome,
                                   "performance": set_performance,
                                   "commentary": set_commentary, "drafts": set_drafts,
                                   "ambient": set_ambient, "own_time": set_own_time, "explore": explore, "window": lambda *a: window(*a), "projects": projects_menu, "changes": changes_menu, "abilities": show_abilities, "curious": lambda: show_page("What Juniper is curious about", lambda a: a.curiosity.page()),
@@ -3016,6 +3290,8 @@ def main() -> int:
                 elif kind == "wave":  # you waved at the webcam
                     mascot.waved()
                 elif kind == "perch":
+                    if not mascot.housed:
+                        mascot.get_down()  # off a wall first, or the hop can't start
                     if not mascot.housed and mascot._jump_to(int(data)):
                         mascot._wake()
                     else:

@@ -168,7 +168,12 @@ def test_stop_ends_it_and_pause_keeps_it_for_later(tmp):
         kept = B.Saved().session
         assert kept and kept["stage"] == "video" and kept["video"]["id"] == "vid1" and not calls
         FakeBrowser.stop_at = None
-        assert s._watch_due()  # it goes on with it, before anything else
+        assert s.identity.count_today("watching") == 0  # a paused session doesn't use up one of the day's
+        assert not s._watch_due()  # not straight away: ten minutes after a pause
+        since = s._since
+        s._since = lambda kind: timedelta(minutes=11) if kind == "watching (paused)" else since(kind)
+        assert s._watch_due()  # then it goes on with it, before anything else
+        s._since = since
         s.watch()
         assert len(calls) == 1 and B.Saved().session is None and "vid1" in B.Saved().seen
         assert B.Saved().seen.count("vid1") == 1  # the same video, not a second session
@@ -205,9 +210,9 @@ def test_when_a_session_is_due(tmp):
         assert s._watch_due()  # but not while you're away
         routine.quiet_now = lambda: False
         saved = B.Saved()
-        saved.minutes = 59
+        saved.minutes = 119
         saved.save()
-        assert not s._watch_due()  # today's minutes are used up
+        assert not s._watch_due()  # today's minutes are used up (120 by default now)
         saved.session = {"id": "x", "stage": "pages"}
         saved.save()
         assert s._watch_due()  # except to finish the one under way
@@ -215,9 +220,12 @@ def test_when_a_session_is_due(tmp):
         saved.save()
         s.watch()
         s.presence.update = lambda: PR.ACTIVE
-        assert not s._watch_due()  # not straight after one
+        assert not s._watch_due()  # not straight after one while you're using the PC
+        gap = s._gap
+        assert timedelta(minutes=15) <= gap <= timedelta(minutes=30)
+        assert all(not s._watch_due() for _ in range(5)) and s._gap == gap  # the random wait holds until the next session
         s.presence.update = lambda: PR.AWAY
-        assert not s._watch_due()
+        assert s._watch_due()  # you're away: no waiting
     finally:
         undo()
 

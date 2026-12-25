@@ -3,7 +3,8 @@
     you type -> Assistant.written() -> handle() with a ChatChannel -> her replies are written, not spoken
     she has something to say on her own -> Assistant._out() -> into the history, spoken only in voice mode
 
-The history is kept on this PC (last 300 messages). Nothing in it is sent anywhere by itself: Claude gets the
+The history is kept on this PC: the last 300 messages in chat.json; when it fills up, the oldest 100 move to
+chat_archive/<year-month>.jsonl (one message per line), so nothing is thrown away. Nothing in it is sent anywhere by itself: Claude gets the
 conversation it's in, as before, and a few recent lines when a written conversation starts again.
 """
 
@@ -18,7 +19,8 @@ from pathlib import Path
 from .identity import SECRET
 
 log = logging.getLogger(__name__)
-_KEEP = 300
+_KEEP = 300  # in chat.json; past this, the oldest go to the archive until _AFTER are left
+_AFTER = 200
 
 
 class ChatLog:
@@ -32,6 +34,8 @@ class ChatLog:
             self.items = []
         self.unread = 0
         self.live = ""  # her reply while she's still writing it; shown, never saved
+        self.total = len(self.items)  # messages added since it started, counting the ones loaded: only ever grows
+        self.archive = path.parent / "chat_archive"
 
     def writing(self, text: str) -> None:
         """Her reply so far, so the window can show it as it's written."""
@@ -45,7 +49,10 @@ class ChatLog:
         with self._lock:
             if who == "her":
                 self.live = ""
-            self.items = (self.items + [m])[-_KEEP:]
+            self.items.append(m)
+            self.total += 1
+            if len(self.items) > _KEEP:
+                self._archive()
             if who == "her" and kind != "reply":
                 self.unread += 1
             try:
@@ -57,6 +64,34 @@ class ChatLog:
         if self.on_change:
             self.on_change(m)
         return m
+
+    def _archive(self) -> None:
+        """Move the oldest messages to chat_archive/<year-month>.jsonl, leaving _AFTER. Kept if the archive can't be written."""
+        old = self.items[:-_AFTER]
+        try:
+            self.archive.mkdir(exist_ok=True)
+            months: dict[str, list[dict]] = {}
+            for m in old:
+                months.setdefault(str(m.get("at", ""))[:7] or "undated", []).append(m)
+            for month, ms in months.items():
+                with open(self.archive / f"{month}.jsonl", "a", encoding="utf-8") as f:  # nothing secret kept for good
+                    f.writelines(json.dumps({**m, "text": "(left out: looked like a password or code)"}
+                                            if SECRET.search(m["text"]) else m, ensure_ascii=False) + "\n" for m in ms)
+        except OSError:
+            log.exception("Could not archive old chat messages; keeping them in chat.json")
+            self.items = self.items[-_KEEP * 3:]  # don't grow without end
+            return
+        self.items = self.items[-_AFTER:]
+        log.info("Moved %d old chat messages to %s", len(old), self.archive.name)
+
+    def since(self, seen: int) -> tuple[list[dict], int, bool]:
+        """For a window that has shown `seen` messages (by total): (what's new, the total now, redraw from scratch?).
+        Counts by total, not by length: once the history is full its length stops changing."""
+        with self._lock:
+            new = self.total - seen
+            if new < 0 or new > len(self.items):
+                return list(self.items), self.total, True
+            return self.items[len(self.items) - new:], self.total, False
 
     def recent(self, n: int = 6, hours: float = 12) -> list[dict]:
         cut = datetime.now().timestamp() - hours * 3600
