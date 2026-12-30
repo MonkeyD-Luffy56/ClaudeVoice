@@ -36,7 +36,8 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-USB_ID = "VID_2341&PID_1002&MI_00"  # Arduino UNO R4 WiFi, its serial interface
+USB_IDS = ("VID_2341&PID_1002&MI_00", "VID_2341&PID_1002&MI_01", "VID_2341&PID_1002")  # Arduino UNO R4 WiFi
+# (which interface carries the serial port differs between PCs and drivers: all are looked at)
 HELLO = b"DESKMASCOT JUNIPER"
 # While any of these run, the IDE is compiling or uploading and needs the port to itself.
 BUILD_TOOLS = frozenset({"arm-none-eabi-gcc.exe", "arm-none-eabi-g++.exe", "arm-none-eabi-ld.exe", "bossac.exe",
@@ -66,18 +67,19 @@ def find_ports() -> list[str]:
     except OSError:
         return []
     found = []
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Enum\USB\{USB_ID}") as k:
-            for i in range(winreg.QueryInfoKey(k)[0]):
-                try:
-                    with winreg.OpenKey(k, winreg.EnumKey(k, i) + r"\Device Parameters") as d:
-                        name = str(winreg.QueryValueEx(d, "PortName")[0]).upper()
-                except OSError:
-                    continue
-                if name in present and name not in found:
-                    found.append(name)
-    except OSError:
-        pass
+    for usb_id in USB_IDS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Enum\USB\{usb_id}") as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    try:
+                        with winreg.OpenKey(k, winreg.EnumKey(k, i) + r"\Device Parameters") as d:
+                            name = str(winreg.QueryValueEx(d, "PortName")[0]).upper()
+                    except OSError:
+                        continue
+                    if name in present and name not in found:
+                        found.append(name)
+        except OSError:
+            pass
     return found
 
 
@@ -227,10 +229,10 @@ def open_any(name: str):
     return TcpPort(name[4:]) if name.startswith("tcp:") else SerialPort(name)
 
 
-def desk_code(path: Path) -> str:
-    """The 6-digit code the phone page must send with a chat; made once, kept in desk_code.txt."""
+def desk_code(path: Path, new: bool = False) -> str:
+    """The 6-digit code the phone page must send with a chat; made once, kept in desk_code.txt (new=True: a new one)."""
     try:
-        code = path.read_text().strip()
+        code = "" if new else path.read_text().strip()
         if re.fullmatch(r"\d{6}", code):
             return code
     except OSError:
@@ -347,12 +349,21 @@ class DeskBuddy:
 
     def _find(self, now: float) -> None:
         self.wait_until = now + 10
-        for name in self.ports():
+        names = self.ports()
+        said = getattr(self, "said", set())
+        self.said = said
+        if not names and "none" not in said:
+            said.add("none")
+            log.info("Desk mascot: no board found yet (plug it in by USB, or see Wi-Fi in the README)")
+        for name in names:
             if self.quiet.get(name, 0) > now:
                 continue
             try:
                 port = self.open_port(name)
-            except OSError:
+            except OSError as exc:
+                if name not in said:
+                    said.add(name)
+                    log.info("Desk mascot: can't open %s yet (%s); close the Serial Monitor if it's open", name, exc)
                 continue  # in use (the IDE's Serial Monitor, say): try again later
             if self._hello(port):
                 self.port, self.held, self.held_at = port, "", -1e9
@@ -402,11 +413,19 @@ class DeskBuddy:
     # -- the phone page's chat, through the board --
     @property
     def code(self) -> str:
-        return desk_code(self.code_file or Path(__file__).resolve().parents[1] / "desk_code.txt")
+        return desk_code(self._code_path())
+
+    def _code_path(self) -> Path:
+        return self.code_file or Path(__file__).resolve().parents[1] / "desk_code.txt"
 
     def _phone(self, line: bytes) -> None:
         kind, rest = line[:1], line[1:]
-        if kind == b"G":  # "show me the code": on the eyes, never in the log
+        if kind == b"G":  # "show me the code" (G1: the page was reset, make a new one): on the eyes, never in the log
+            now = self.clock()
+            if rest.strip() == b"1" and now - getattr(self, "new_code_at", -1e9) > 30:
+                self.new_code_at = now
+                desk_code(self._code_path(), new=True)
+                log.info("Desk mascot: the phone page was reset, made a new chat code")
             self._send("Jk" + self.code)
             log.info("Desk mascot: showing the chat code on its eyes")
         elif kind == b"A":

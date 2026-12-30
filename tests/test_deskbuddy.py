@@ -296,3 +296,24 @@ Interface: 10.0.0.5 --- 0x9
         assert db.wifi_hosts("192.168.1.50") == ["192.168.1.50", "192.168.137.23"]
     finally:
         subprocess.run = real
+
+
+def test_reset_makes_a_new_code_but_not_too_often(tmp):
+    r = Rig(tmp=tmp)
+    r.run(0.3)
+    old = r.buddy.code
+    phone(r, "G1")
+    r.run(0.3)
+    new = r.buddy.code
+    assert r.sent[-1] == "Jk" + new and (tmp / "desk_code.txt").read_text().strip() == new
+    phone(r, "G1")  # again at once: shows the same code, no new one
+    r.run(0.3)
+    assert r.buddy.code == new and r.sent[-1] == "Jk" + new
+    r.t += 31
+    phone(r, "G1")
+    r.run(0.3)
+    assert (tmp / "desk_code.txt").read_text().strip() == r.buddy.code
+
+
+def test_finds_the_board_on_either_usb_interface(tmp=None):
+    assert set(db.USB_IDS) >= {"VID_2341&PID_1002&MI_00", "VID_2341&PID_1002&MI_01"}
