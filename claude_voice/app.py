@@ -3246,7 +3246,9 @@ def main() -> int:
         from .deskbuddy import DeskBuddy
 
         holder["buddy"] = DeskBuddy(lambda: {"astate": mascot.astate, "activity": mascot.activity,
-                                             "loud": mascot.loudness() if mascot.astate == "speaking" else None})
+                                             "loud": mascot.loudness() if mascot.astate == "speaking" else None,
+                                             "x": mascot.x / max(1, mascot.screen_wh[0])},
+                                    get_assistant=lambda: holder.get("a"))
         holder["buddy"].start()
     screen = ScreenWatcher(own_rects=lambda: [*mascot.own_rects, *(mascot.panels.rects() if mascot.panels else [])],
                            activity_log=config.ACTIVITY_LOG if config.LOG_ACTIVITY else None)

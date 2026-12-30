@@ -146,3 +146,4 @@ REMOTE_PORT = int(_env("REMOTE_PORT", "8765"))
 
 # The desk mascot (Arduino UNO R4 WiFi with two round eye screens) by USB; see deskbuddy.py
 DESK_MASCOT = _env("DESK_MASCOT", "1") == "1"
+DESK_MASCOT_HOST = _env("DESK_MASCOT_HOST", "")  # its Wi-Fi address(es), comma separated, if it is not on your hotspot

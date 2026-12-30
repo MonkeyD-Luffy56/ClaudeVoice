@@ -2,7 +2,15 @@
 
 The board takes one-line commands over its USB cable, the same ones its Bluetooth phone page sends,
 so the phone and Juniper work at once. Its eyes follow her: thinking, talking (with her voice level),
-listening, asleep, her moods, and what she says typed as subtitles.
+listening, asleep, her moods, and what she says typed as subtitles; its eyes follow her round the screen.
+
+It also carries the phone page's chat: the page sends the text to the board over Bluetooth, the board passes
+it on here, and Claude answers as Juniper (the same as the phone app's chat, on your own plan). The page has to
+send the 6-digit code shown on the board's eyes (desk_code.txt), five wrong codes lock it for ten minutes, and
+anything she'd ask a yes for gets a no from there.
+
+With Wi-Fi set in its sketch the board takes the same lines on TCP port 8766 instead: it's looked for among the
+devices on this PC's mobile hotspot (192.168.137.x) and at CLAUDE_VOICE_DESK_MASCOT_HOST.
 
 Juniper only writes to a board with the UNO R4 WiFi's USB id that answers "J?" with "DESKMASCOT JUNIPER":
 another sketch on the board, or any other serial device, is left alone after that one question. She lets
@@ -17,8 +25,14 @@ import ctypes.wintypes as wt
 import logging
 import queue
 import re
+import secrets
+import select
+import socket
+import subprocess
 import threading
 import time
+from collections import deque
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -30,8 +44,13 @@ BUILD_TOOLS = frozenset({"arm-none-eabi-gcc.exe", "arm-none-eabi-g++.exe", "arm-
 REFRESH = 4.0  # lasting states are said again this often (the board drops them after 8 s without)
 MOODS = {"happy": "h", "amused": "h", "playful": "h", "calm": "h", "excited": "e", "proud": "e", "curious": "c",
          "analysing": "c", "surprised": "w", "confused": "q", "love": "v", "affectionate": "v", "nervous": "f",
-         "scared": "f", "worried": "f"}
-ACTIVITY = {"dizzy": "d", "dance": "e", "celebrate": "e", "lookaround": "c", "edgepeek": "c", "wave": "h"}
+         "scared": "f", "worried": "f", "sad": "u", "annoyed": "a", "frustrated": "a", "disagreeing": "a"}
+ACTIVITY = {"dizzy": "d", "dance": "e", "celebrate": "e", "lookaround": "c", "edgepeek": "c", "wave": "h",
+            "sulk": "a", "sigh": "u"}
+TCP_PORT = 8766
+HOTSPOT = "192.168.137."  # what Windows' mobile hotspot hands out
+REPLY_MOST = 1500  # bytes of one reply sent to the phone
+NO_YES = " (I can't take a yes from the desk mascot, so that's a no for now: ask me on the PC or in the phone app.)"
 
 
 # -- finding the board --------------------------------------------------------
@@ -158,6 +177,86 @@ class SerialPort:
             self.h = None
 
 
+class TcpPort:
+    """The board over Wi-Fi: same lines as the cable."""
+
+    def __init__(self, host: str) -> None:
+        self.name = "tcp:" + host
+        self.s = socket.create_connection((host, TCP_PORT), timeout=1.0)
+        self.s.settimeout(0.5)
+
+    def write(self, data: bytes) -> None:
+        self.s.sendall(data)
+
+    def read(self) -> bytes:
+        if not select.select([self.s], [], [], 0)[0]:
+            return b""
+        data = self.s.recv(1024)
+        if not data:
+            raise OSError("the board closed the connection")
+        return data
+
+    def close(self) -> None:
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def wifi_hosts(extra: str = "") -> list[str]:
+    """Where a board on Wi-Fi might be: the addresses set by hand, then devices on this PC's mobile hotspot."""
+    hosts = [h.strip() for h in extra.split(",") if h.strip()]
+    try:
+        out = subprocess.run(["arp", "-a"], capture_output=True, text=True, timeout=3,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for ip in re.findall(r"^\s*(192\.168\.137\.\d+)\s+\S+\s+dynamic", out, re.M):
+        if not ip.endswith((".1", ".255")) and ip not in hosts:
+            hosts.append(ip)
+    return hosts
+
+
+def find_all() -> list[str]:
+    from . import config
+
+    return find_ports() + ["tcp:" + h for h in wifi_hosts(config.DESK_MASCOT_HOST)]
+
+
+def open_any(name: str):
+    return TcpPort(name[4:]) if name.startswith("tcp:") else SerialPort(name)
+
+
+def desk_code(path: Path) -> str:
+    """The 6-digit code the phone page must send with a chat; made once, kept in desk_code.txt."""
+    try:
+        code = path.read_text().strip()
+        if re.fullmatch(r"\d{6}", code):
+            return code
+    except OSError:
+        pass
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    path.write_text(code)
+    return code
+
+
+class _Channel:
+    """Where ask_remote sends her replies: back to the phone page through the board."""
+
+    def __init__(self, buddy: "DeskBuddy") -> None:
+        self.buddy = buddy
+
+    def say(self, text: str) -> None:
+        self.buddy._reply(text)
+
+    def confirm(self, question: str) -> bool:
+        self.buddy._reply(question + NO_YES)
+        return False
+
+    def answer(self, yes: bool) -> None:
+        pass
+
+
 def screen_text(text: str, most: int = 70) -> str:
     """What fits the board's subtitle: plain ASCII, one line, at most `most` characters."""
     t = text.translate({0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"', 0x2013: "-", 0x2014: "-", 0x2026: "..."})
@@ -170,10 +269,15 @@ class DeskBuddy:
     """Keeps the desk mascot's eyes in step with Juniper. state() gives her astate, activity, emotion and the
     loudness of her voice (0-1 or None); on_event gets the assistant's events. Everything runs on its own thread."""
 
-    def __init__(self, state, open_port=SerialPort, ports=find_ports, is_building=building, clock=time.monotonic,
-                 pause=time.sleep) -> None:
+    def __init__(self, state, open_port=open_any, ports=find_all, is_building=building, clock=time.monotonic,
+                 pause=time.sleep, get_assistant=lambda: None, code_file: Path | None = None) -> None:
         self.state, self.open_port, self.ports, self.is_building = state, open_port, ports, is_building
-        self.clock, self.pause = clock, pause
+        self.clock, self.pause, self.get_assistant = clock, pause, get_assistant
+        self.code_file = code_file
+        self.outbox: deque[bytes] = deque()  # chat replies, a few lines a pass so the board keeps up
+        self.ask_code, self.ask_text, self.asking = "", b"", False
+        self.tries, self.locked_until = 0, 0.0
+        self.look_x, self.moved_at, self.look_at = None, -1e9, -1e9
         self.events: queue.Queue = queue.Queue()
         self.port = None
         self.fps: float | None = None  # the board's frame rate, as it reports it
@@ -234,6 +338,8 @@ class DeskBuddy:
         try:
             self._read()
             self._send_state(now)
+            for _ in range(min(4, len(self.outbox))):
+                self.port.write(self.outbox.popleft() + b"\n")
         except OSError as exc:
             log.info("Desk mascot link lost (%s)", exc)
             self._let_go()
@@ -254,6 +360,7 @@ class DeskBuddy:
                 log.info("Desk mascot linked on %s", name)
                 while not self.events.empty():  # old news
                     self.events.get_nowait()
+                self._send(f"T{int(time.time() + time.localtime().tm_gmtoff)}")  # its clock, in this PC's time
                 return
             port.close()
             self.quiet[name] = now + 60  # another sketch on it: leave it alone for a minute
@@ -283,11 +390,78 @@ class DeskBuddy:
         self.inbox = (self.inbox + self.port.read())[-512:]
         *lines, self.inbox = self.inbox.split(b"\n")
         for line in lines:
-            if m := re.match(rb"fps: ([\d.]+)", line.strip()):
+            line = line.rstrip(b"\r")
+            if line.startswith(b"P"):
+                self._phone(line[1:])
+            elif m := re.match(rb"fps: ([\d.]+)", line.strip()):
                 first = self.fps is None
                 self.fps = float(m.group(1))
                 if first:
                     log.info("Desk mascot draws at %.1f fps", self.fps)
+
+    # -- the phone page's chat, through the board --
+    @property
+    def code(self) -> str:
+        return desk_code(self.code_file or Path(__file__).resolve().parents[1] / "desk_code.txt")
+
+    def _phone(self, line: bytes) -> None:
+        kind, rest = line[:1], line[1:]
+        if kind == b"G":  # "show me the code": on the eyes, never in the log
+            self._send("Jk" + self.code)
+            log.info("Desk mascot: showing the chat code on its eyes")
+        elif kind == b"A":
+            self.ask_code, self.ask_text = rest.decode("ascii", "replace").strip(), b""
+        elif kind == b"B":
+            self.ask_text = (self.ask_text + rest)[:4000]
+        elif kind == b"E":
+            self._ask(self.ask_text.replace(b"\x1e", b"\n").decode("utf-8", "replace").strip())
+
+    def _ask(self, text: str) -> None:
+        now = self.clock()
+        if now < self.locked_until:
+            return self._queue(b"R!locked")
+        if not secrets.compare_digest(self.ask_code.encode(), self.code.encode()):
+            self.tries += 1
+            if self.tries >= 5:
+                self.tries, self.locked_until = 0, now + 600
+                log.warning("Desk mascot: five wrong chat codes, chat locked for ten minutes")
+            return self._queue(b"R!code")
+        self.tries = 0
+        a = self.get_assistant()
+        if a is None:
+            return self._queue(b"R!wait")
+        if self.asking:
+            return self._queue(b"R!busy")
+        if not text:
+            return self._queue(b"R2")
+        self.asking = True
+
+        def run() -> None:
+            try:
+                a.ask_remote(text, _Channel(self))
+            except Exception as exc:
+                log.exception("Desk mascot chat failed")
+                self._reply(f"Something broke: {exc}")
+            finally:
+                self.asking = False
+                self._queue(b"R2")
+
+        threading.Thread(target=run, name="desk-mascot-chat", daemon=True).start()
+
+    def _reply(self, text: str) -> None:
+        """One message of hers: to the phone in pieces (R0, R+..., R1), and as a subtitle on the eyes."""
+        if not text:
+            return
+        data = text.replace("\r", "").replace("\n", "\x1e").encode("utf-8")
+        if len(data) > REPLY_MOST:
+            data = data[:REPLY_MOST - 3].decode("utf-8", "ignore").encode("utf-8") + "\u2026".encode("utf-8")
+        lines = [b"R0", *(b"R+" + data[i:i + 18] for i in range(0, len(data), 18)), b"R1"]
+        if t := screen_text(text):
+            lines = [b"X", *(b"W" + t[i:i + 19].encode() for i in range(0, len(t), 19)), b"Y"] + lines
+        self._queue(*lines)
+
+    def _queue(self, *lines: bytes) -> None:
+        self.outbox.extend(lines)  # deque appends are thread-safe
 
     def _send(self, *lines: str) -> None:
         self.port.write("".join(line + "\n" for line in lines).encode("ascii", "replace"))
@@ -313,6 +487,13 @@ class DeskBuddy:
             self.activity = activity
             if activity in ACTIVITY:
                 self._send("J" + ACTIVITY[activity])
+        x = s.get("x")  # where she is on the screen, 0 to 1: the eyes follow her while she moves
+        if x is not None:
+            if self.look_x is None or abs(x - self.look_x) > 0.03:
+                self.look_x, self.moved_at = x, now
+            if now - self.moved_at < 1.5 and now - self.look_at > 0.3:
+                self._send(f"L{max(-10, min(10, round((x - 0.5) * 20)))},0")
+                self.look_at = now
         astate = s.get("astate")
         if astate == "thinking":
             want = "t"

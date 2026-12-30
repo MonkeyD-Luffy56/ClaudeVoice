@@ -15,7 +15,7 @@ class FakeBoard:
     def write(self, data):
         if self.fail_after is not None and len(self.lines) >= self.fail_after:
             raise OSError(31, "write failed")
-        for line in data.decode().splitlines():
+        for line in data.decode("latin-1").replace("\r", "").split("\n")[:-1]:  # like the sketch: only \r and \n end a line
             self.lines.append(line)
             if line == "J?" and self.mascot:
                 self.out += b"DESKMASCOT JUNIPER 1\r\n"
@@ -29,7 +29,7 @@ class FakeBoard:
 
 
 class Rig:
-    def __init__(self, mascot=True, fail_after=None):
+    def __init__(self, mascot=True, fail_after=None, tmp=None, assistant=None):
         self.t, self.build = 100.0, False
         self.s = {"astate": "idle", "activity": "idle", "loud": None}
         self.boards = []
@@ -40,7 +40,9 @@ class Rig:
             return b
 
         self.buddy = db.DeskBuddy(lambda: dict(self.s), open_port=open_port, ports=lambda: ["COM10"],
-                                  is_building=lambda: self.build, clock=lambda: self.t, pause=lambda s: None)
+                                  is_building=lambda: self.build, clock=lambda: self.t, pause=lambda s: None,
+                                  get_assistant=lambda: assistant,
+                                  code_file=(tmp / "desk_code.txt") if tmp else None)
 
     def run(self, seconds=0.0, dt=0.13):
         end = self.t + seconds
@@ -151,3 +153,146 @@ def test_windows_structures(tmp=None):
         raise AssertionError("opened a port that isn't there")
     except OSError:
         pass
+
+
+# -- the phone page's chat, through the board --
+class FakeJuniper:
+    def __init__(self, reply="Hi! Sure.", ask=None):
+        self.reply, self.ask, self.got = reply, ask, []
+
+    def ask_remote(self, text, channel):
+        self.got.append(text)
+        if self.ask:
+            self.yes = channel.confirm(self.ask)
+        channel.say(self.reply)
+
+
+def phone(r, *lines):
+    r.boards[-1].out += b"".join(b"P" + l.encode() + b"\r\n" for l in lines)
+
+
+def chat(r, code, text):
+    phone(r, "A" + code, *("B" + text[i:i + 19] for i in range(0, len(text), 19)), "E")
+
+
+def wait_reply(r, most=4.0):
+    import time as _t
+    end = _t.time() + 5
+    while _t.time() < end:
+        r.run(0.3)
+        if "R2" in r.sent:
+            r.run(1.0)  # let the outbox drain
+            return
+        _t.sleep(0.01)
+
+
+def got_reply(r):
+    data, out = b"", []
+    for l in r.sent:
+        if l == "R0":
+            data = b""
+        elif l.startswith("R+"):
+            data += l[2:].encode("latin-1")
+        elif l == "R1":
+            out.append(data.replace(b"\x1e", b"\n").decode("utf-8"))
+    return out
+
+
+def test_chat_with_the_right_code(tmp):
+    j = FakeJuniper("Hello there, this is a reply that is longer than one piece.\nSecond line \u2014 caf\u00e9.")
+    r = Rig(tmp=tmp, assistant=j)
+    r.run(0.3)
+    code = (tmp / "desk_code.txt").read_text().strip() if (tmp / "desk_code.txt").exists() else r.buddy.code
+    assert len(code) == 6 and code.isdigit()
+    chat(r, code, "what's the weather like where you are today?")
+    wait_reply(r)
+    assert j.got == ["what's the weather like where you are today?"]
+    assert got_reply(r) == ["Hello there, this is a reply that is longer than one piece.\nSecond line \u2014 caf\u00e9."]
+    assert all(len(l) <= 20 for l in r.sent)  # the board keeps 20 characters a line
+    assert "Y" in r.sent  # also shown as a subtitle
+
+
+def test_wrong_code_and_lockout(tmp):
+    j = FakeJuniper()
+    r = Rig(tmp=tmp, assistant=j)
+    r.run(0.3)
+    code = r.buddy.code
+    wrong = "000000" if code != "000000" else "111111"
+    for _ in range(5):
+        chat(r, wrong, "hi")
+        r.run(0.5)
+    assert r.sent.count("R!code") == 5 and not j.got
+    chat(r, code, "hi")  # locked now, even with the right code
+    r.run(0.5)
+    assert "R!locked" in r.sent and not j.got
+    r.t += 601
+    chat(r, code, "hi")
+    wait_reply(r)
+    assert j.got == ["hi"]
+
+
+def test_no_yes_from_the_desk(tmp):
+    j = FakeJuniper("ok", ask="Shall I delete the old files?")
+    r = Rig(tmp=tmp, assistant=j)
+    r.run(0.3)
+    chat(r, r.buddy.code, "clean up")
+    wait_reply(r)
+    assert j.yes is False
+    assert any("Shall I delete" in t and "no for now" in t for t in got_reply(r))
+
+
+def test_show_code_goes_to_the_eyes_only(tmp):
+    r = Rig(tmp=tmp)
+    r.run(0.3)
+    phone(r, "G")
+    r.run(0.3)
+    assert r.sent.count("Jk" + r.buddy.code) == 1
+
+
+def test_clock_set_on_link(tmp=None):
+    r = Rig()
+    r.run(0.3)
+    t = [l for l in r.sent if l.startswith("T")]
+    assert len(t) == 1 and int(t[0][1:]) > 1700000000
+
+
+def test_eyes_follow_her_while_she_moves(tmp=None):
+    r = Rig()
+    r.s["x"] = 0.5
+    r.run(2.0)
+    n = len(r.sent)
+    r.s["x"] = 0.95
+    r.run(0.5)
+    looks = [l for l in r.sent[n:] if l.startswith("L")]
+    assert looks and looks[-1] == "L9,0"
+    n = len(r.sent)
+    r.run(3.0)  # she's stopped: the board's own looking takes over again
+    assert not [l for l in r.sent[n + 2:] if l.startswith("L")]
+
+
+def test_new_moods(tmp=None):
+    r = Rig()
+    r.run(0.3)
+    r.buddy.on_event("mood", "sad")
+    r.buddy.on_event("mood", "annoyed")
+    r.run(0.2)
+    assert "Ju" in r.sent and "Ja" in r.sent
+
+
+def test_wifi_hosts_only_from_hotspot(tmp=None):
+    import subprocess
+
+    out = """
+Interface: 192.168.137.1 --- 0x12
+  Internet Address      Physical Address      Type
+  192.168.137.23        aa-bb-cc-dd-ee-ff     dynamic
+  192.168.137.255       ff-ff-ff-ff-ff-ff     static
+Interface: 10.0.0.5 --- 0x9
+  10.0.0.7              11-22-33-44-55-66     dynamic
+"""
+    real = subprocess.run
+    subprocess.run = lambda *a, **k: type("R", (), {"stdout": out})()
+    try:
+        assert db.wifi_hosts("192.168.1.50") == ["192.168.1.50", "192.168.137.23"]
+    finally:
+        subprocess.run = real

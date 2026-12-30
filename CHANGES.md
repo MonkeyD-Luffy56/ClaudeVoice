@@ -5,6 +5,12 @@ state before the work of 20 December 2026 and `before-person` the one before the
 `before-autonomy` is the one before her own projects. She can propose changes to a few files of the app, which the
 user applies; she can't change her permissions or this file.
 
+## Desk mascot: chat with Claude, Wi-Fi, more expressive eyes (deskbuddy.py)
+- The DeskMascot phone page's chat now goes to Claude (as Juniper) instead of Gemini: the page sends the text to the board over Bluetooth, the board passes it on by USB, and ClaudeVoice answers through the same ask_remote path as the phone app; replies go back to the page in pieces and are typed on the eyes. The page must send a 6-digit code shown on the eyes ("Show code"; kept in desk_code.txt, which git ignores; never logged); five wrong codes lock it for ten minutes; anything that would need a yes gets a no from the desk ("ask on the PC or in the phone app").
+- Wi-Fi: with Wi-Fi set in the sketch (arduino_secrets.h) the board takes the same lines on TCP port 8766; ClaudeVoice looks for it only among devices on this PC's Mobile Hotspot (192.168.137.x, from arp) and at CLAUDE_VOICE_DESK_MASCOT_HOST. No network scanning.
+- The board's clock is set to the PC's when linked; the eyes follow her across the screen while she moves; her sad and annoyed moods have their own faces.
+- Tests: 8 more in tests/test_deskbuddy.py (code, lockout, no yes, code on the eyes only, clock, looking, moods, hotspot addresses). Needs a restart of ClaudeVoice and the new sketch uploaded.
+
 ## Juniper on the desk mascot (deskbuddy.py)
 - The DeskMascot twin-eye robot (Arduino UNO R4 WiFi, sketch DeskMascotTwin.ino in the portfolio-dev repo) now follows her over its USB cable: thinking, talking (eyes bounce with her voice), listening, asleep, her moods, and what she says typed as subtitles; its phone page keeps working over Bluetooth and shows "Juniper linked". She only writes to a UNO R4 WiFi that answers "J?" as the desk mascot (anything else gets that one question and is left alone), lets go of the port while the Arduino IDE compiles or uploads and whenever writing fails, and says goodbye when she closes. No new packages (Windows serial through ctypes). Off with CLAUDE_VOICE_DESK_MASCOT=0. Tests: tests/test_deskbuddy.py (7, with a pretend board; the real port isn't opened). Needs a restart of ClaudeVoice, and the new sketch uploaded to the board.
 
