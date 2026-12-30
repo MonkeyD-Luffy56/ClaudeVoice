@@ -5,6 +5,13 @@ state before the work of 20 December 2026 and `before-person` the one before the
 `before-autonomy` is the one before her own projects. She can propose changes to a few files of the app, which the
 user applies; she can't change her permissions or this file.
 
+## Desk mascot as a little display: your cursor, web pages, Juniper walking on it (deskdisplay.py, deskbrowser.py)
+
+- tools/desk-display/install.ps1 adds a 480x240 virtual monitor (the signed Virtual Display Driver, release 25.7.23; uninstall.ps1 removes it): the desk mascot's two screens beside your screen. Your cursor goes onto it and the board draws it over its eyes. Windows that land there are moved back to your main screen.
+- Links Juniper opens go to a small browser on its left screen (its own Chrome profile, phone layout fitted to 240x240), with both eyes small on the right screen and her walking under them. Click, scroll and type there with your cursor (Alt+Left: back); "close the tab", "put it on my screen". Private-looking pages are blacked out. Only the parts of the page that change are sent.
+- Her visits are now drawn by the board (her pose once, then just where she is), over the eyes, which stay put; she wanders across both screens. Drop her onto them from the PC screen, or pick her up there and carry her back.
+- The board redraws only what changed (up to 30 fps), and the cable is asked to go faster (falls back to 115200 by itself).
+
 ## Desk mascot: videos, Juniper visiting its screens, eyes that hear you (deskshow.py, deskbuddy.py)
 
 - "Play *name* on the desk mascot" (or ask her) plays a video file from your folders on its two round screens; sound plays on the PC; "stop the video" ends it. Frames go one at a time over USB (120x120, 16-bit) or Wi-Fi (80x80, 8-bit), and the board says when each is drawn, so nothing piles up; frames are skipped to keep time with the sound. Local files only.

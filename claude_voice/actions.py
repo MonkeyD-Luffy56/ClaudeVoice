@@ -164,6 +164,7 @@ class Actions:
         self.present = False  # they're at the PC (her own doing): only her own pointer, never their mouse or keyboard
         self.own = False  # nobody asked: she never presses OWN_REFUSE things
         self.pointer = lambda x, y: None  # set by the app: shows where her pointer pressed
+        self.desk_tab = None  # set by the app while the desk mascot is linked: web links open on its left screen
         self._mine = 0.0  # when she last used the real mouse or keyboard
         self._last_hwnd = 0  # the window her pointer last worked in
 
@@ -575,6 +576,10 @@ class Actions:
     def _open(self, target: str) -> str:
         if not target:
             return "nothing to open"
+        if self.desk_tab is not None and re.match(r"(?i)https?://", target):
+            done = self.desk_tab(target)
+            if done:
+                return done
         key = target.lower().removesuffix(".exe").strip()
         if key in _URI_APPS:
             target = _URI_APPS[key]

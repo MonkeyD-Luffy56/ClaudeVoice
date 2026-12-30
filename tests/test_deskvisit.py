@@ -21,6 +21,10 @@ class Win:
 class Desk:
     def __init__(self, linked=True, busy=""):
         self.linked, self.busy, self.small, self.played, self.left = linked, busy, False, [], 0
+        self.showing, self.walker, self.ended = busy if busy in ("video", "tab") else "", None, 0
+
+    def end_visit(self):
+        self.ended += 1
 
     def play(self, show):
         self.played.append(show)
@@ -47,16 +51,16 @@ def test_hops_over_and_back(tmp=None):
     m.x = 1800.0  # nearer the right side
     assert m.go_desk()
     assert m.at_desk and not m.root.shown and m.activity == "desk" and d.played[0].kind == "visit"
-    assert d.played[0].left_x > 480  # she comes in from the right, the side she left by
+    assert d.played[0].enter == -1  # the desk mascot is to the right: in by its left edge, nearer the PC
     assert not m.go_desk()  # once at a time
     m.trick("come")  # "come back"
     assert d.left == 1 and m.at_desk  # she walks off its screens first...
-    m.back_from_desk(-1)  # ...and the link says she's out (on the left)
-    assert not m.at_desk and m.root.shown and m.x == m.wa[0] + m.half and m.hops == [5]
+    m.back_from_desk(1)  # ...and the link says she's out (back in at the PC screen's right edge)
+    assert not m.at_desk and m.root.shown and m.x == m.wa[2] - m.half and m.hops == [5]
 
 
 def test_no_hop_when_not_free(tmp=None):
-    for d in (Desk(linked=False), Desk(busy="video"), None):
+    for d in (Desk(linked=False), Desk(busy="video"), Desk(busy="visit"), None):
         m = critter(d)
         assert not m.go_desk() and m.root.shown
     m = critter(Desk(linked=False))
@@ -119,3 +123,31 @@ def test_play_finds_only_videos(tmp=None):
         assert not calls
     finally:
         local_commands._search_files = real
+
+
+def test_dropped_onto_its_screens(tmp=None):
+    d = Desk()
+    m = critter(d)
+    m.deskdisplay = types.SimpleNamespace(area=lambda: (1920, 840, 2400, 1080))
+    m.grab, m.trail, m.mode = (0, 0, 0, 0), [], "held"
+    m._release(types.SimpleNamespace(x_root=1920 + 300, y_root=840 + 100))  # let go over the right screen
+    assert m.at_desk and not m.root.shown and d.played and d.played[0].mode == "fall"
+    w = d.played[0]
+    assert abs(w.x + w.w / 2 - (300 - 240 + 280)) < 1  # where you let go, in desk pixels
+
+
+def test_carried_back_from_its_screens(tmp=None):
+    from claude_voice.deskshow import DeskWalker
+
+    d = Desk()
+    m = critter(d)
+    m.deskdisplay = types.SimpleNamespace(area=lambda: (1920, 840, 2400, 1080))
+    m.at_desk = True
+    d.walker = w = DeskWalker(enter=-1, drop_at=(100, 120))
+    w.tick(0.0)
+    m._wake = lambda *a: None
+    m._desk_mouse("down", types.SimpleNamespace(x_root=1920 + 100, y_root=840 + 120))
+    assert m.desk_drag and w.mode == "held"
+    m._desk_mouse("drag", types.SimpleNamespace(x_root=1920 + 120, y_root=840 + 110))
+    m._desk_mouse("up", types.SimpleNamespace(x_root=900, y_root=500))  # let go over the PC screen
+    assert not m.at_desk and d.ended == 1 and m.root.shown and m.mode == "air" and (m.x, m.y) == (900, 500)

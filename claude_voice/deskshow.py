@@ -134,90 +134,209 @@ COLS, ROWS = (6, 32), (4, 23)  # the part of her 38 x 23 grid that's drawn (room
 FEET_Y = 186  # where she stands on the round screens
 
 
-class VisitShow(Show):
-    """Juniper hops off the PC screen into the desk mascot: walks in on the left eye, has a look round, walks
-    across to the right eye, waves, and walks off (back to the PC). state() gives her astate and emotion, so she
-    talks and feels while she's there. leave() makes her head off early."""
+def palette_sprite(img: np.ndarray, key=(255, 0, 254), most: int = 31) -> tuple[list[int], bytes]:
+    """A small RGB picture as the board's sprite: up to `most` colours (RGB565) and one colour number a pixel,
+    0 for see-through (the key colour). Rare shades are merged into the nearest kept colour."""
+    flat = img.reshape(-1, 3).astype(int)
+    see = (flat == key).all(axis=1)
+    cols, inv, counts = np.unique(flat[~see], axis=0, return_inverse=True, return_counts=True)
+    keep = np.argsort(-counts)[:most]
+    kept = cols[keep]
+    nearest = np.argmin(((cols[:, None, :] - kept[None, :, :]) ** 2).sum(axis=2), axis=1)  # each colour's stand-in
+    idx = np.zeros(len(flat), np.uint8)
+    idx[~see] = nearest[inv.reshape(-1)] + 1
+    pal = [int(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)) for r, g, b in kept]
+    return pal, idx.tobytes()
+
+
+class DeskWalker:
+    """Juniper on the desk mascot's two screens, drawn by the board itself over its eyes (they stay where they
+    are): her pose goes over once (Q), then only where she is (O), so she moves as smoothly as the board draws.
+
+    She walks in from the side nearer the PC, wanders between the two screens (looking round, waving, the odd
+    hop) and after a while walks off back to the PC. You can pick her up (grab/drag/drop) and drop her anywhere
+    on them. While a web page is on the left screen (tab()), she stays on the bottom of the right one, walking
+    between the two small eyes there.
+
+    Desk pixels: the left screen is 0-239, a gap, the right screen 280-519."""
 
     kind = "visit"
+    SCALE, TAB_SCALE = 4, 3
+    FLOOR, TAB_FLOOR = 214, 216
 
-    def __init__(self, state=lambda: {}, side: int = -1, small: bool = False, linger: float = 6.0) -> None:
+    def __init__(self, state=lambda: {}, enter: int = -1, linger: float = 30.0, tab=lambda: False,
+                 drop_at: tuple[float, float] | None = None, rng=None) -> None:
+        import random
+
         from . import pixel32, sprites
 
         self.sprites, self.pixel32 = sprites, pixel32
-        self.state, self.small = state, small
-        self.w = (COLS[1] - COLS[0]) * CELL * 2  # on the board
-        self.left_x = -self.w + 30 if side < 0 else 2 * SCREEN + GAP - 30  # where she comes in
-        self.x = float(self.left_x)
-        self.stops = [SCREEN // 2 - self.w // 2, SCREEN + GAP + SCREEN // 2 - self.w // 2]
-        self.plan = [("walk", self.stops[0 if side < 0 else 1]), ("look", linger), ("walk", self.stops[1 if side < 0 else 0]),
-                     ("wave", linger * 0.6), ("walk", 2 * SCREEN + GAP + 10 if side < 0 else -self.w - 10)]
-        self.step, self.t0, self.last = 0, None, None
-        self.cache: dict = {}
+        self.state, self.tab, self.linger = state, tab, linger
+        self.rng = rng or random.Random()
+        self.cols, self.rows = COLS[1] - COLS[0], ROWS[1] - ROWS[0]
+        self.feet = self.sprites.FEET - ROWS[0] + 1  # cells from her top to under her feet
+        self.sc = self.SCALE
+        self.enter = enter
+        self.x = -self.w + 2.0 if enter < 0 else self.right_end - 2.0  # her left edge, desk pixels
+        self.y = float(self.floor)  # under her feet
+        self.vy, self.mode = 0.0, "walk"  # walk, idle, wave, hop, held, fall, out
+        self.target = self._spot()
+        self.t0 = self.phase_at = self.last = None
+        self.until = 0.0
         self.going = False
+        self.cache: dict = {}
+        self.pose_key = None
+        if drop_at is not None:  # dropped on it from the PC screen
+            self.x, self.y = drop_at[0] - self.w / 2, drop_at[1] + self.feet * self.sc / 2
+            self.mode, self.vy = "fall", 0.0
 
-    def leave(self) -> None:
-        """Off she goes, the quickest way out."""
-        if not self.going:
-            self.going = True
-            out = 2 * SCREEN + GAP + 10 if self.x > SCREEN else -self.w - 10
-            self.plan, self.step = [("walk", out)], 0
+    # -- where things are --
+    @property
+    def w(self) -> int:
+        return self.cols * self.sc
+
+    @property
+    def right_end(self) -> int:
+        return 2 * SCREEN + GAP
+
+    @property
+    def floor(self) -> int:
+        return self.TAB_FLOOR if self.tab() else self.FLOOR
+
+    def _range(self) -> tuple[float, float]:
+        """Where her left edge can go."""
+        if self.tab():  # under the right screen's two small eyes (centres 78 and 162 on it)
+            return SCREEN + GAP + 78 - self.w / 2, SCREEN + GAP + 162 - self.w / 2
+        return 6.0, self.right_end - self.w - 6.0
+
+    def _spot(self) -> float:
+        lo, hi = self._range()
+        for _ in range(8):
+            x = self.rng.uniform(lo, hi)
+            mid = x + self.w / 2
+            if not SCREEN - 10 < mid < SCREEN + GAP + 10:  # not stood in the gap between the screens
+                return x
+        return lo
 
     @property
     def exit_side(self) -> int:
-        return 1 if self.x > SCREEN else -1
+        return self.enter
 
-    def next_frame(self, now: float) -> tuple[str, bytes] | None:
+    def hit(self, x: float, y: float) -> bool:
+        """Is desk pixel x, y on her (with a little room)?"""
+        top = self.y - self.feet * self.sc
+        return self.x - 6 <= x <= self.x + self.w + 6 and top - 6 <= y <= self.y + 6
+
+    # -- you --
+    def grab(self, x: float, y: float) -> None:
+        self.mode, self.vy = "held", 0.0
+        self.drag(x, y)
+
+    def drag(self, x: float, y: float) -> None:
+        if self.mode == "held":
+            self.x, self.y = x - self.w / 2, y + self.feet * self.sc * 0.6  # held by the head
+
+    def drop(self) -> None:
+        if self.mode == "held":
+            self.mode, self.vy = "fall", 0.0
+
+    def leave(self) -> None:
+        """Off she goes, back to the PC."""
+        if not self.going:
+            self.going = True
+            if self.mode not in ("held", "fall"):
+                self.mode = "walk"
+            self.target = -self.w - 12 if self.enter < 0 else self.right_end + 12
+
+    # -- each frame --
+    def tick(self, now: float) -> bool:
+        """Move her on; False once she's gone."""
         if self.t0 is None:
-            self.t0 = self.last = self.phase_at = now
-        dt, self.last = min(0.25, now - self.last), now
-        if self.step >= len(self.plan):
-            return None
-        what, arg = self.plan[self.step]
+            self.t0 = self.phase_at = self.last = now
+            self.until = now + self.linger
+        dt, self.last = min(0.1, now - self.last), now
+        self.sc = self.TAB_SCALE if self.tab() else self.SCALE
+        if self.tab():
+            self.until = max(self.until, now + 5)  # with the page up she stays, then lingers a little
+        if not self.going and now > self.until and self.mode not in ("held", "fall"):
+            self.leave()
+        if self.mode == "fall":
+            self.vy += 900 * dt
+            self.y += self.vy * dt
+            if self.y >= self.floor:
+                self.y, self.vy = float(self.floor), 0.0
+                self._next(now, "idle", 1.2)
+        elif self.mode == "hop":
+            self.vy += 900 * dt
+            self.y += self.vy * dt
+            if self.y >= self.floor:
+                self.y = float(self.floor)
+                self._next(now, "idle", 0.8)
+        elif self.mode == "walk":
+            d = self.target - self.x
+            self.x += (1 if d > 0 else -1) * min(abs(d), 70 * dt)  # 70 desk pixels a second
+            self.y += (self.floor - self.y) * min(1.0, 8 * dt)  # (the floor moves when a page opens)
+            if abs(self.target - self.x) < 0.5:
+                if self.going:
+                    return False
+                r = self.rng.random()
+                self._next(now, "wave" if r < 0.2 else "hop" if r < 0.3 else "idle", self.rng.uniform(1.5, 4))
+                if self.mode == "hop":
+                    self.vy = -260.0
+        elif self.mode in ("idle", "wave") and now - self.phase_at > self.hold:
+            self.mode, self.target = "walk", self._spot()
+        if not self.going and self.mode == "walk":
+            lo, hi = self._range()
+            if not lo - 1 <= self.target <= hi + 1:  # a page opened (or closed): somewhere that fits now
+                self.target = self._spot()
+        return True
+
+    def _next(self, now: float, mode: str, hold: float) -> None:
+        self.mode, self.phase_at, self.hold = mode, now, hold
+
+    def placements(self) -> list[tuple[int, int, int, int] | None]:
+        """Where she is on each screen: (x, y of her top-left, scale, flip) or None."""
+        x, top = int(round(self.x)), int(round(self.y - self.feet * self.sc))
+        out = []
+        for s, left in ((0, 0), (1, SCREEN + GAP)):
+            on = x - left < SCREEN and x - left + self.w > 0
+            out.append((x - left, top, self.sc, 0) if on and not (self.tab() and s == 0) else None)
+        return out
+
+    def sprite(self, now: float) -> tuple[tuple, list[int], bytes]:
+        """Her pose now: (key, palette, colour numbers), 26 x 19 cells."""
         s = self.state() or {}
-        pose = {"look": 0, "eyes": "open", "mouth": "", "arms": "out", "legs": "stand", "bob": 0}
-        beat = int((now - self.t0) * 8)
-        if what == "walk":
-            d = arg - self.x
-            go = (1 if d > 0 else -1) * min(abs(d), 75 * dt, 11)  # about 75 desk pixels a second, never a trail
-            self.x += go
-            pose.update(look=1 if d > 0 else -1, legs=("walk1", "stand", "walk2", "stand")[beat % 4],
-                        arms=("swing1", "out", "swing2", "out")[beat % 4], bob=beat % 2)
-            if abs(arg - self.x) < 0.5:
-                self._next(now)
-        elif what == "look":
+        beat = int((now - (self.t0 or now)) * 8)
+        facing = 1 if self.target > self.x else -1
+        pose = {"look": facing if self.mode == "walk" else 0, "eyes": "open", "mouth": "", "arms": "out",
+                "legs": "stand", "bob": 0, "look_y": 0}
+        if self.mode == "walk":
+            pose.update(legs=("walk1", "stand", "walk2", "stand")[beat % 4], arms=("swing1", "out", "swing2", "out")[beat % 4],
+                        bob=beat % 2)
+        elif self.mode == "held":
+            pose.update(legs="dangle", arms=("flail1", "flail2")[beat // 2 % 2], eyes="wide")
+        elif self.mode in ("fall", "hop"):
+            pose.update(legs="jump", arms="up")
+        elif self.mode == "wave":
+            pose.update(arms=("wave", "wave2")[beat // 2 % 2], mouth="smile", eyes="happy")
+        else:
             t = now - self.phase_at
             pose.update(look=(-1, 0, 1, 0)[int(t / 1.2) % 4], eyes="closed" if t % 2.7 < 0.15 else "open")
-            if t > arg:
-                self._next(now)
-        elif what == "wave":
-            pose.update(arms=("wave", "wave2")[beat // 2 % 2], mouth="smile", eyes="happy", look=0)
-            if now - self.phase_at > arg:
-                self._next(now)
         if s.get("astate") == "speaking":
             pose["mouth"] = ("open", "small")[beat // 2 % 2]
-        elif s.get("astate") == "thinking":
-            pose.update(look_y=-1, look=1)
+        elif s.get("astate") == "thinking" and self.mode != "held":
+            pose.update(look_y=-1)
         if s.get("emotion") in ("happy", "excited", "playful", "amused", "proud") and pose["eyes"] == "open":
             pose["eyes"] = "happy"
-        return self._picture(pose)
-
-    def _next(self, now: float) -> None:
-        self.step, self.phase_at = self.step + 1, now
-
-    def _picture(self, pose: dict) -> tuple[str, bytes]:
         key = tuple(sorted(pose.items()))
-        img = self.cache.get(key)
-        if img is None:
-            grid = self.sprites.build_frame(eyes=pose["eyes"], look=pose["look"], mouth=pose["mouth"],
-                                            arms=pose["arms"], legs=pose["legs"], bob=pose["bob"],
-                                            look_y=pose.get("look_y", 0))
+        got = self.cache.get(key)
+        if got is None:
+            grid = self.sprites.build_frame(eyes=pose["eyes"], look=pose["look"], mouth=pose["mouth"], arms=pose["arms"],
+                                            legs=pose["legs"], bob=pose["bob"], look_y=pose["look_y"])
             grid = [row[COLS[0]:COLS[1]] for row in grid[ROWS[0]:ROWS[1]]]
-            key_colour = "#FF00FE"
-            pic = np.asarray(self.pixel32.render(grid, CELL, key_colour).convert("RGB")).copy()
-            pic[(pic[..., 0] == 255) & (pic[..., 1] == 0) & (pic[..., 2] == 254)] = 0  # see-through: the black screen
-            img = self.cache[key] = pic
-        x = int(round(self.x))
-        y = FEET_Y - (self.sprites.FEET - ROWS[0]) * CELL * 2
-        on = (1 if x < SCREEN and x + self.w > 0 else 0) | (2 if x + self.w > SCREEN + GAP else 0)
-        return frame(img, x, x - SCREEN - GAP, y, 2, self.small, screens=on or 1)
+            img = np.asarray(self.pixel32.render(grid, 1, "#FF00FE").convert("RGB"))
+            got = self.cache[key] = palette_sprite(img)
+        return (key, *got)
+
+    def stop(self) -> None:
+        pass

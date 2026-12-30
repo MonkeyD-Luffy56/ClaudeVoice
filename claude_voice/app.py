@@ -22,6 +22,7 @@ import math
 import os
 import queue
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -365,6 +366,10 @@ class HerPointer:
 class Mascot:
     at_desk = False  # (defaults, also for tests that make one without __init__)
     desk = None
+    deskdisplay = None  # the desk mascot's screens as a display for the cursor (deskdisplay.DeskDisplay)
+    catcher = None
+    browser = None  # the desk mascot's small browser (deskbrowser.DeskBrowser), while a page is open
+    desk_drag = False
 
     def __init__(self, root: tk.Tk, scale: int, actions: dict, screen=None) -> None:
         self.root = root
@@ -770,18 +775,26 @@ class Mascot:
         return False
 
     # -- visiting the desk mascot ------------------------------------------------------
-    def go_desk(self) -> bool:
-        """Hop off the PC screen onto the desk mascot's two screens (she walks across its eyes), if it's free."""
-        from .deskshow import VisitShow
+    def desk_side(self) -> int:
+        """Which side of the PC screen the desk mascot is on (its display, if it's on; else the right)."""
+        r = self.deskdisplay.area() if self.deskdisplay is not None else None
+        return -1 if r is not None and r[2] <= self.screen_wh[0] / 2 else 1
 
-        if self.at_desk or self.housed or self.desk is None or not self.desk.linked or self.desk.busy:
+    def go_desk(self, drop_at: tuple[float, float] | None = None, linger: float | None = None) -> bool:
+        """Hop off the PC screen onto the desk mascot's two screens, where the board draws her walking about over
+        its eyes (they stay where they are); dropped there, she lands where you let go. Not while a video's on."""
+        from .deskshow import DeskWalker
+
+        if self.at_desk or self.housed or self.desk is None or not self.desk.linked or self.desk.busy in ("video", "visit"):
             return False
-        side = -1 if self.x < self.screen_wh[0] / 2 else 1
-        visit = VisitShow(state=lambda: {"astate": self.astate, "emotion": self.emotion}, side=side,
-                          small=self.desk.small)
+        side = self.desk_side()
+        desk = self.desk
+        visit = DeskWalker(state=lambda: {"astate": self.astate, "emotion": self.emotion}, enter=-side,
+                           linger=linger or (90.0 if drop_at else random.uniform(25, 45)),
+                           tab=lambda: desk.showing == "tab", drop_at=drop_at)
         if self.desk.play(visit):
             return False
-        self.at_desk, self.desk_side = True, side
+        self.at_desk = True
         self.did["desk"] = time.monotonic()
         self.root.withdraw()
         self.bubble.withdraw()
@@ -791,14 +804,18 @@ class Mascot:
         log.info("Juniper hopped over to the desk mascot")
         return True
 
-    def back_from_desk(self, side: int) -> None:
-        """Back from the desk mascot: she pops in at the side of the screen nearer where she left it."""
+    def back_from_desk(self, side: int, at: tuple[float, float] | None = None) -> None:
+        """Back from the desk mascot: she pops in at the side of the screen nearer it (or, carried back, where
+        you let go of her, and falls from there)."""
         if not self.at_desk:
             return
         self.at_desk = False
         lo, hi = self.wa[0] + self.half, self.wa[2] - self.half
         self.x = lo if side < 0 else hi
         self.y, self.mode, self.vx, self.vy = self.wa[3], "ground", 0.0, 0.0
+        if at is not None:
+            self.x, self.y, self.mode = max(lo, min(hi, at[0])), min(self.wa[3], at[1]), "air"
+            self.bounces, self.impact, self.jump_target = 0, 0.0, None
         self.placed = self.shown_key = None
         if not self.hidden and not self.housed:
             self.root.deiconify()
@@ -813,6 +830,9 @@ class Mascot:
             return
         if name == "desk_back":
             return  # she's already here
+        if name == "desk_tab":  # a page opened on its left screen: she goes along, under the two small eyes
+            self.go_desk()
+            return
         if name == "desk":
             if not self.go_desk():
                 self.say("The desk mascot isn't free right now." if self.desk is not None and self.desk.linked
@@ -881,6 +901,11 @@ class Mascot:
 
     def _release(self, e) -> None:
         self.last_touch = time.monotonic()
+        spot = self._desk_spot(e.x_root, e.y_root) if self.mode == "held" else None
+        if spot is not None and self.go_desk(drop_at=spot):  # dropped onto the desk mascot's screens
+            self.grab = None
+            self.trail.clear()
+            return
         if self.mode == "held":
             vx, vy = self._throw_speed()
             lim = 30 * self.sf
@@ -901,6 +926,96 @@ class Mascot:
             self._hop(6)
         self.grab = None
         self.trail.clear()
+
+    # -- the desk mascot's screens as a little display (deskdisplay.py) --
+    def _desk_spot(self, x: float, y: float) -> tuple[float, float] | None:
+        """Desk pixels (left screen 0-239, a gap, right 280-519) for a point on the desk display, or None."""
+        from .deskdisplay import on_screens
+        from .deskshow import GAP, SCREEN
+
+        if self.deskdisplay is None:
+            return None
+        p = on_screens((int(x), int(y)), self.deskdisplay.area())
+        return None if p is None else (p[1] + p[0] * (SCREEN + GAP), float(p[2]))
+
+    def _desk_display(self) -> None:
+        """Every few seconds: keep a hidden window over the desk display, so clicks there reach the page or
+        Juniper (nothing of Windows shows on it), and move back any window that's wandered onto it."""
+        d = self.deskdisplay
+        r = d.area() if d is not None else None
+        if r is None:
+            if self.catcher is not None:
+                self.catcher.destroy()
+                self.catcher = None
+            return
+        if self.catcher is None:
+            c = self.catcher = tk.Toplevel(self.root)
+            c.overrideredirect(True)
+            c.attributes("-topmost", True)
+            c.configure(bg="black", cursor="arrow")
+            c.bind("<ButtonPress-1>", lambda e: self._desk_mouse("down", e))
+            c.bind("<B1-Motion>", lambda e: self._desk_mouse("drag", e))
+            c.bind("<ButtonRelease-1>", lambda e: self._desk_mouse("up", e))
+            c.bind("<Motion>", lambda e: self._desk_mouse("move", e))
+            c.bind("<MouseWheel>", lambda e: self.browser.wheel(-e.delta) if self._on_page(e) else None)
+            c.bind("<Key>", self._desk_key)
+            self.catcher_at = None
+        if self.catcher_at != r:
+            self.catcher_at = r
+            self.catcher.geometry(f"{r[2] - r[0]}x{r[3] - r[1]}+{r[0]}+{r[1]}")
+        try:
+            d.rescue_windows()
+        except Exception:
+            log.exception("Desk display: moving a window back")
+
+    def _on_page(self, e) -> tuple[int, int] | None:
+        """Where on the page (screen pixels) the pointer is, if a page is on the left screen and it's there."""
+        from .deskdisplay import on_screens
+
+        if self.browser is None or self.desk is None or self.desk.showing != "tab":
+            return None
+        p = on_screens((e.x_root, e.y_root), self.deskdisplay.area())
+        return (p[1], p[2]) if p and p[0] == 0 else None
+
+    def _desk_mouse(self, what: str, e) -> None:
+        walker = self.desk.walker if self.desk is not None else None
+        spot = self._desk_spot(e.x_root, e.y_root)
+        if what == "down" and walker is not None and spot is not None and walker.hit(*spot):
+            self.desk_drag = True  # picked her up off its screens
+            walker.grab(*spot)
+            self._wake()
+            return
+        if self.desk_drag:
+            if what == "drag" and spot is not None:
+                walker and walker.drag(*spot)
+            elif what == "up":
+                self.desk_drag = False
+                if spot is None and self.at_desk:  # carried back onto the PC screen: she falls from there
+                    self.desk.end_visit()
+                    self.back_from_desk(1, at=(e.x_root, e.y_root))
+                elif walker is not None:
+                    walker.drop()
+            return
+        page = self._on_page(e)
+        if page is None:
+            return
+        if what == "down":
+            self.catcher.focus_force()  # you clicked the page: your typing goes to it
+        self.browser.mouse({"down": "down", "up": "up"}.get(what, "move"), *page)
+
+    _KEYS = {"Return": "Enter", "BackSpace": "Backspace", "Tab": "Tab", "Escape": "Escape", "Delete": "Delete",
+             "Left": "ArrowLeft", "Right": "ArrowRight", "Up": "ArrowUp", "Down": "ArrowDown", "Home": "Home",
+             "End": "End", "Prior": "PageUp", "Next": "PageDown", "space": " "}
+
+    def _desk_key(self, e) -> None:
+        if self.browser is None or self.desk is None or self.desk.showing != "tab":
+            return
+        if e.keysym == "Left" and e.state & 0x20000:  # Alt+Left: back
+            return self.browser.back()
+        if e.keysym in self._KEYS:
+            return self.browser.key(self._KEYS[e.keysym])
+        if e.char and e.char.isprintable():
+            self.browser.text(e.char)
 
     def _throw_speed(self) -> tuple[float, float]:
         """The mouse's speed over its last tenth of a second (pixels per 1/30 s), or none if it had stopped:
@@ -983,6 +1098,8 @@ class Mascot:
 
     def _step(self) -> None:
         now = time.monotonic()
+        if self.deskdisplay is not None and self._every("deskdisplay", 2):
+            self._desk_display()
         if self._every("top", 2):
             self.wa = work_area()
             self.root.attributes("-topmost", True)
@@ -1559,8 +1676,8 @@ class Mascot:
                 choice = "walk"
             elif self._jump_to(self.last_fg):
                 return
-        if choice == "desk":  # walk to the nearer side and hop off it
-            self.target_x, self.after_walk, self.trip_at = (lo if self.x - lo < hi - self.x else hi), "desk", 0.0
+        if choice == "desk":  # walk to the side the desk mascot is on and hop off it
+            self.target_x, self.after_walk, self.trip_at = (lo if self.desk_side() < 0 else hi), "desk", 0.0
             choice = "walk"
         if choice == "climb":  # walk to the nearer side first
             self.target_x, self.after_walk, self.trip_at = (lo if self.x - lo < hi - self.x else hi), "climb", 0.0
@@ -3270,10 +3387,43 @@ def main() -> int:
         if op == "visit":
             emit("trick", "desk")
             return "hopping over to the desk mascot (you walk across its two screens, then come back)"
+        if op in ("open", "tab"):
+            return desk_tab(str(act.get("url") or act.get("target") or ""))
+        if op == "close":
+            if buddy.showing == "tab":
+                buddy.stop_show()
+                return "closed the page on the desk mascot"
+            return "no page was open on the desk mascot"
+        if op == "screen":  # the page onto the PC screen instead
+            url = mascot.browser.url if mascot.browser is not None else ""
+            if not url.startswith("http"):
+                return "no page is open on the desk mascot"
+            buddy.stop_show()
+            os.startfile(url)
+            return f"opened {url} on the PC screen and closed it on the desk mascot"
         if op == "back":
             emit("trick", "desk_back")
             return "coming back from the desk mascot" if mascot.at_desk else "you're not at the desk mascot"
-        return f"unknown desk op {op!r}: video, stop, visit or back"
+        return f"unknown desk op {op!r}: video, stop, open, close, screen, visit or back"
+
+    def desk_tab(url: str) -> str:
+        """Open a page on the desk mascot's left screen, in its small browser; "" if it can't take it now (the
+        link then opens on the PC as usual)."""
+        from .deskbrowser import DeskBrowser, TabShow
+
+        buddy = holder.get("buddy")
+        url = url.strip()
+        if buddy is None or not buddy.linked or not re.match(r"(?i)https?://", url) or buddy.showing == "video":
+            return ""
+        if mascot.browser is None or not mascot.browser.alive or buddy.showing != "tab":
+            mascot.browser = DeskBrowser(config.DESK_BROWSER_DIR)
+            if buddy.play(TabShow(mascot.browser, cursor=mascot.deskdisplay.cursor)):
+                mascot.browser = None
+                return ""
+        mascot.browser.open(url)
+        emit("trick", "desk_tab")
+        where = " (your cursor goes onto it past the edge of your screen)" if mascot.deskdisplay.area() else ""
+        return f"opened {url} on the desk mascot's left screen{where}"
 
     def desk_video(path: str, sound: bool = True) -> str:
         from pathlib import Path
@@ -3367,10 +3517,16 @@ def main() -> int:
 
         def desk_show_end(show) -> None:
             if show.kind == "visit":
-                emit("desk_back", str(show.exit_side))
+                emit("desk_back", str(-show.exit_side))  # she left by its edge nearer the PC: in at that side
+            elif show.kind == "tab" and mascot.browser is show.browser:
+                mascot.browser = None
+
+        from .deskdisplay import DeskDisplay
+
+        mascot.deskdisplay = DeskDisplay()
 
         holder["buddy"] = mascot.desk = DeskBuddy(desk_state, get_assistant=lambda: holder.get("a"),
-                                                  on_show_end=desk_show_end)
+                                                  on_show_end=desk_show_end, cursor=mascot.deskdisplay.cursor)
         holder["buddy"].start()
     screen = ScreenWatcher(own_rects=lambda: [*mascot.own_rects, *(mascot.panels.rects() if mascot.panels else [])],
                            activity_log=config.ACTIVITY_LOG if config.LOG_ACTIVITY else None)
@@ -3433,9 +3589,11 @@ def main() -> int:
                     holder["a"].session.ready()
                     holder["a"].ask_ui = chat_ask
                     holder["a"].actions.ui = ui_action
+                    if holder.get("buddy") is not None and config.DESK_TABS:  # her links: onto its left screen
+                        holder["a"].actions.desk_tab = desk_tab
                     if holder.get("buddy") is not None:  # "play X on the desk mascot" and the rest, without Claude
                         holder["a"].local.desk = desk_action
-                        holder["a"].local.desk_busy = lambda: holder["buddy"].busy
+                        holder["a"].local.desk_busy = lambda: holder["buddy"].showing
                     holder["a"].actions.pointer = lambda x, y: emit("pointer", f"{x},{y}")
                     mascot.gestures = holder["a"].gestures
                     holder["a"].gestures.on_wave = lambda: emit("wave")

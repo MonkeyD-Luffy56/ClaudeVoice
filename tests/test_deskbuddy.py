@@ -11,7 +11,7 @@ class FakeBoard:
     def __init__(self, name, mascot=True, fail_after=None):
         self.name, self.mascot, self.fail_after = name, mascot, fail_after
         self.lines, self.out, self.closed = [], b"", False
-        self.buf, self.pixels, self.frames, self.ack = b"", 0, [], True
+        self.buf, self.pixels, self.frames, self.ack, self.poses = b"", 0, [], True, []
 
     def write(self, data):
         if self.fail_after is not None and len(self.lines) >= self.fail_after:
@@ -22,7 +22,7 @@ class FakeBoard:
                 take = min(self.pixels, len(self.buf))
                 self.frames[-1][1] += self.buf[:take]
                 self.buf, self.pixels = self.buf[take:], self.pixels - take
-                if not self.pixels and self.ack:
+                if not self.pixels and self.ack and self.frames[-1][0] != "Q":
                     self.out += b"z\r\n"
                 continue
             if b"\n" not in self.buf:
@@ -34,7 +34,14 @@ class FakeBoard:
             self.lines.append(line)
             if line == "J?" and self.mascot:
                 self.out += b"DESKMASCOT JUNIPER 1\r\n"
-            if line.startswith("Z") and line != "Ze":
+            if line.startswith("Q"):  # her pose: palette and colour numbers follow
+                w, h, n = map(int, line[1:].split(","))
+                self.poses.append((w, h, n))
+                self.pixels = n * 2 + w * h
+                self.frames.append(["Q", b""])
+                self.ack_next = False
+                continue
+            if line.startswith("Z") and line[1] not in "et":
                 m, xl, xr, y, w, h, f, sc, clr = map(int, line[1:].split(","))
                 assert w * sc <= 240 and h * sc <= 240 and w * (1 if f else 2) <= 480, line
                 self.frames.append([line, b""])
@@ -480,36 +487,194 @@ def test_play_needs_the_link(tmp=None):
     assert "isn't linked" in r.buddy.play(v) and v.cap.released
 
 
-def test_juniper_visits_across_both_screens(tmp=None):
-    from claude_voice.deskshow import GAP, SCREEN, VisitShow
+def test_juniper_walks_on_its_screens(tmp=None):
+    import random
+
+    from claude_voice.deskshow import DeskWalker
 
     r = Rig()
     r.run(0.3)
-    v = VisitShow(state=lambda: {"astate": "speaking", "emotion": "happy"}, side=-1, linger=1.0)
-    r.buddy.play(v)
-    r.run(25, dt=0.05)
-    frames = r.boards[-1].frames
-    assert r.buddy.show is None and r.ended == [v] and v.exit_side == 1
-    masks = [int(h[1:].split(",")[0]) for h, _ in frames]
-    xs = [int(h[1:].split(",")[1]) for h, _ in frames]
-    assert masks[0] == 1 and 3 in masks and masks[-1] == 2  # in on the left, across both, out on the right
-    assert xs == sorted(xs)  # left to right all the way
-    steps = [b - a for a, b in zip(xs, xs[1:])]
-    assert max(steps) <= 11  # small steps: her blank edges wipe where she was
-    assert all(len(px) == 78 * 57 * 2 for _, px in frames)
+    w = DeskWalker(state=lambda: {"astate": "speaking", "emotion": "happy"}, enter=-1, linger=6, rng=random.Random(2))
+    r.buddy.play(w)
+    r.run(30, dt=0.02)
+    b = r.boards[-1]
+    assert r.buddy.walker is None and r.ended == [w] and w.exit_side == -1
+    places = [l for l in b.lines if l.startswith("O")]
+    assert places[0].startswith("O0,") and places[-1] == "O-"  # in on the left screen; gone at the end
+    assert any(l.startswith("O1,") for l in places)  # over to the right screen too
+    xs = [int(l[1:].split(",")[1]) for l in places if l.startswith("O0,")]
+    assert max(abs(a - c) for a, c in zip(xs, xs[1:])) <= 4  # smooth: a few pixels a step
+    assert b.poses and all(p == (26, 19, p[2]) and p[2] <= 32 for p in b.poses)
+    assert len(b.poses) < len(places)  # a pose goes once; after that only where she is
 
 
-def test_visit_can_be_cut_short(tmp=None):
-    from claude_voice.deskshow import VisitShow
+def test_visit_cut_short_and_carried_off(tmp=None):
+    from claude_voice.deskshow import DeskWalker
 
     r = Rig()
     r.run(0.3)
-    v = VisitShow(side=1, linger=30)
-    r.buddy.play(v)
-    r.run(4, dt=0.05)  # walking in from the right
+    w = DeskWalker(enter=-1, linger=60)
+    r.buddy.play(w)
+    r.run(3, dt=0.02)
     r.buddy.leave()
-    r.run(6, dt=0.05)
-    assert r.buddy.show is None and v.exit_side == 1  # out the way she came, well before 30 s
+    r.run(8, dt=0.02)
+    assert r.buddy.walker is None and r.ended == [w]  # walked off well before a minute
+    w2 = DeskWalker(enter=-1, linger=60)
+    r.buddy.play(w2)
+    r.run(1, dt=0.02)
+    r.buddy.end_visit()  # picked up and carried back to the PC screen
+    r.run(0.1)
+    assert r.buddy.walker is None and r.ended == [w] and r.sent[-1] == "O-"
+
+
+def test_picked_up_and_dropped(tmp=None):
+    from claude_voice.deskshow import DeskWalker
+
+    w = DeskWalker(enter=-1, linger=60)
+    w.tick(0.0)
+    w.grab(300, 60)
+    assert w.mode == "held" and w.hit(300, 60)
+    w.drag(400, 80)
+    w.tick(0.05)
+    assert w.placements()[1] is not None and w.sprite(0.05)[0] and dict(w.sprite(0.05)[0])["legs"] == "dangle"
+    w.drop()
+    t = 0.05
+    while w.mode == "fall":
+        t += 0.02
+        w.tick(t)
+    assert w.y == w.FLOOR and abs(w.x + w.w / 2 - 400) < 1  # fell straight down where you let go
+
+
+def test_with_a_page_up_she_stays_under_the_small_eyes(tmp=None):
+    import random
+
+    from claude_voice.deskshow import GAP, SCREEN, DeskWalker
+
+    tab = [True]
+    w = DeskWalker(enter=-1, linger=1, tab=lambda: tab[0], rng=random.Random(4))
+    t = 0.0
+    for _ in range(3000):
+        t += 0.02
+        assert w.tick(t)  # a page is up: she doesn't leave
+    lo, hi = SCREEN + GAP + 78 - w.w / 2, SCREEN + GAP + 162 - w.w / 2
+    assert lo - 1 <= w.x <= hi + 1 and w.sc == w.TAB_SCALE
+    assert w.placements()[0] is None and w.placements()[1] is not None  # never over the page
+    tab[0] = False
+    while w.tick(t) and t < 200:
+        t += 0.02
+    assert t < 200  # the page closed: she heads back
+
+
+class FakeTab:
+    """A page in the small browser, without Chrome."""
+
+    def __init__(self):
+        import numpy as np
+
+        self.frame, self.alive, self.thread, self.url, self.title = np.zeros((240, 240, 3), np.uint8), True, object(), "https://x.test", "X"
+        self.closed = False
+
+    def close(self):
+        self.closed, self.alive = True, False
+
+
+def test_page_sends_only_what_changed(tmp=None):
+    from claude_voice.deskbrowser import TabShow
+
+    r = Rig()
+    r.run(0.3)
+    page = FakeTab()
+    page.frame[:] = 255  # a white page
+    cur = [None]
+    tab = TabShow(page, cursor=lambda: cur[0])
+    r.buddy.play(tab)
+    r.run(3, dt=0.01)
+    b = r.boards[-1]
+    assert "Zt1" in b.lines
+    sent = sum(len(px) for h, px in b.frames if h.startswith("Z1"))
+    assert sent == 240 * 240 * 2  # the whole page once...
+    assert all(len(px) <= tab.budget for h, px in b.frames if h.startswith("Z1"))
+    n = len(b.frames)
+    r.run(1, dt=0.01)
+    assert len(b.frames) == n  # ...and nothing while it sits still
+    page.frame[100:110, 50:60] = 0  # a button lights up
+    r.run(0.3, dt=0.01)
+    assert len(b.frames) == n + 1 and b.frames[-1][0] == "Z1,50,0,100,10,10,0,1,0"
+    cur[0] = (0, 120, 120)  # your cursor on the page: drawn in, a small patch
+    r.run(0.3, dt=0.01)
+    h = b.frames[-1][0].split(",")
+    assert int(h[4]) <= 12 and int(h[5]) <= 19
+    r.buddy.stop_show()
+    r.run(0.1)
+    assert page.closed and b.lines[-1] == "Zt0"
+
+
+def test_private_pages_are_blacked_out(tmp=None):
+    from claude_voice.deskbrowser import TabShow
+
+    page = FakeTab()
+    page.frame[:] = 200
+    page.url, page.title = "https://netbanking.example/login", "Log in"
+    img = TabShow(page).picture()
+    assert img.mean() < 10  # black, but for the words "private page"
+
+
+def test_cursor_on_its_screens(tmp=None):
+    r = Rig()
+    cur = [None]
+    r.buddy.cursor = lambda: cur[0]
+    r.run(0.3)
+    cur[0] = (1, 30, 40)
+    r.run(0.1)
+    cur[0] = (0, 200, 10)
+    r.run(0.1)
+    cur[0] = None
+    r.run(0.1)
+    hs = [l for l in r.sent if l.startswith("H")]
+    assert hs == ["H1,30,40", "H0,200,10", "H-"]
+
+
+class SpeedBoard(FakeBoard):
+    """A board whose USB chip only keeps up to `top` baud."""
+
+    def __init__(self, name, top):
+        super().__init__(name)
+        self.top, self.baud, self.asked = top, 115200, None
+
+    def set_baud(self, b):
+        self.baud = b
+        return True
+
+    def write(self, data):
+        if self.asked and self.baud != self.asked:
+            return  # wrong speed: garbage
+        if self.baud > self.top:
+            return
+        for line in data.decode("latin-1").split("\n"):
+            if line.startswith("U"):
+                self.asked = int(line[1:])
+                self.out += b"u\r\n"
+                return
+        super().write(data)
+
+    def read(self):
+        if self.baud > self.top or (self.asked and self.baud != self.asked):
+            self.asked = None if self.baud == 115200 else self.asked  # (it went back to 115200 by itself)
+            return b""
+        return super().read()
+
+
+def test_cable_goes_as_fast_as_it_can(tmp=None):
+    boards = []
+
+    def open_port(name):
+        boards.append(SpeedBoard(name, 1000000))
+        return boards[-1]
+
+    r = Rig()
+    r.buddy.open_port = open_port
+    r.run(0.3)
+    assert r.buddy.linked and boards[-1].baud == 1000000 and r.buddy.slow["COM10"] == {2000000}
 
 
 def test_your_voice_widens_its_eyes(tmp=None):

@@ -107,6 +107,10 @@ class LocalCommands:
             (r"^(?:go|hop|jump|move|walk)(?: over| across)? (?:in)?to (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?|two screens)$"
              r"|^visit (?:the |my )?(?:desk ?mascot|desk ?buddy|robot)$", lambda m: self._mascot("desk", "Off I go!")),
             (r"^play (?P<q>.+?) on (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?|two screens)$", self._desk_video),
+            (r"^close (?:the )?(?:tab|page)(?: on (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?))?$",
+             lambda m: self._desk_op("close", "tab")),
+            (r"^(?:put|move|open) (?:the |that |this )?(?:tab|page|it) on(?:to)? my (?:screen|pc|laptop|computer)$",
+             lambda m: self._desk_op("screen", "tab")),
             (r"^stop (?:the )?(?:video|it|playing)(?: on (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?))?$",
              self._desk_stop),
             (r"^(?:pause|stop|resume|play)(?: (?:the )?(?:music|song|video|it|this|playback))?$",
@@ -385,6 +389,11 @@ class LocalCommands:
         if not found:
             return f"I couldn't find a video called {q}."
         return self.desk({"type": "desk", "op": "video", "path": str(found[0])})
+
+    def _desk_op(self, op: str, needs: str) -> str | None:
+        if self.desk is None or self.desk_busy() != needs:
+            return None  # nothing of the desk mascot's: the usual meaning
+        return self.desk({"type": "desk", "op": op})
 
     def _desk_stop(self, m) -> str | None:
         if self.desk is None or self.desk_busy() != "video":

@@ -140,10 +140,13 @@ class _TIMEOUTS(ctypes.Structure):
                                         "WriteTotalTimeoutMultiplier", "WriteTotalTimeoutConstant")]
 
 
-class SerialPort:
-    """A COM port at 115200 baud: reads never wait, a write gives up after half a second."""
+FAST = (2000000, 1000000, 460800)  # faster cable speeds to try, if the board and its USB chip keep up
 
-    def __init__(self, name: str) -> None:
+
+class SerialPort:
+    """A COM port (115200 baud to start): reads never wait, a write gives up after half a second."""
+
+    def __init__(self, name: str, baud: int = 115200) -> None:
         self.name, self.k = name, _k32()
         h = self.k.CreateFileW("\\\\.\\" + name, 0xC0000000, 0, None, 3, 0, None)  # read+write, not shared, existing
         if not h or h == _INVALID:
@@ -154,7 +157,7 @@ class SerialPort:
             dcb.DCBlength = ctypes.sizeof(_DCB)
             if not self.k.GetCommState(h, ctypes.byref(dcb)):
                 raise OSError(ctypes.get_last_error(), "GetCommState")
-            dcb.BaudRate, dcb.ByteSize, dcb.Parity, dcb.StopBits = 115200, 8, 0, 0
+            dcb.BaudRate, dcb.ByteSize, dcb.Parity, dcb.StopBits = baud, 8, 0, 0
             dcb.flags = 1 | (1 << 4) | (1 << 12)  # binary, DTR on, RTS on; no flow control
             if not self.k.SetCommState(h, ctypes.byref(dcb)):
                 raise OSError(ctypes.get_last_error(), "SetCommState")
@@ -165,6 +168,19 @@ class SerialPort:
         except Exception:
             self.close()
             raise
+
+        self.baud = baud
+
+    def set_baud(self, baud: int) -> bool:
+        dcb = _DCB()
+        dcb.DCBlength = ctypes.sizeof(_DCB)
+        if not self.k.GetCommState(self.h, ctypes.byref(dcb)):
+            return False
+        dcb.BaudRate = baud
+        if not self.k.SetCommState(self.h, ctypes.byref(dcb)):
+            return False
+        self.baud = baud
+        return True
 
     def write(self, data: bytes) -> None:
         n = wt.DWORD()
@@ -281,7 +297,7 @@ class DeskBuddy:
 
     def __init__(self, state, open_port=open_any, ports=find_all, is_building=building, clock=time.monotonic,
                  pause=time.sleep, get_assistant=lambda: None, code_file: Path | None = None,
-                 on_show_end=lambda show: None) -> None:
+                 on_show_end=lambda show: None, cursor=lambda: None) -> None:
         self.state, self.open_port, self.ports, self.is_building = state, open_port, ports, is_building
         self.clock, self.pause, self.get_assistant = clock, pause, get_assistant
         self.code_file = code_file
@@ -293,6 +309,11 @@ class DeskBuddy:
         self.wanted: list = []  # shows asked for from other threads, started by this one
         self.frame_at: float | None = None  # when the last frame went (None: the board has said it's drawn)
         self.on_show_end = on_show_end
+        self.cursor = cursor  # (screen, x, y) of your cursor on the desk display, or None (deskdisplay.py)
+        self.cursor_sent = None
+        self.walker = None  # Juniper on its screens (deskshow.DeskWalker), drawn by the board
+        self.pose_sent, self.placed_sent, self.placed_at = None, [None, None], -1e9
+        self.slow: dict[str, set] = {}  # cable speeds a port couldn't do
         self.you_on, self.you_at = False, -1e9
         self.events: queue.Queue = queue.Queue()
         self.port = None
@@ -318,13 +339,31 @@ class DeskBuddy:
     # -- shows on its screens (called from any thread) --
     @property
     def busy(self) -> str:
-        return self.show.kind if self.show is not None else (self.wanted[-1][0].kind if self.wanted else "")
+        """What's on its screens: "video", "tab", "visit" or ""."""
+        for show, _ in reversed(self.wanted):
+            if show is not None:
+                return show.kind
+        if self.show is not None:
+            return self.show.kind
+        return "visit" if self.walker is not None else ""
+
+    @property
+    def showing(self) -> str:
+        """The video or page on its screens ("video", "tab") or ""."""
+        k = self.show.kind if self.show is not None else ""
+        for show, _ in self.wanted:
+            if show is not None and show.kind != "visit":
+                k = show.kind
+        return k
 
     def play(self, show) -> str:
         """Put a show on its screens: "" if it's on, or why not."""
         if not self.linked:
             show.stop()
             return "the desk mascot isn't linked (plug it in, or turn on Wi-Fi in its sketch)"
+        if getattr(show, "kind", "") == "visit":
+            self.wanted.append((show, "visit"))
+            return ""
         self.wanted.append((show, None))
         return ""
 
@@ -335,6 +374,10 @@ class DeskBuddy:
         """Juniper heads back from its screens."""
         self.wanted.append((None, "leave"))
 
+    def end_visit(self) -> None:
+        """She's gone from its screens right away (picked up and carried back to the PC screen)."""
+        self.wanted.append((None, "gone"))
+
     @property
     def small(self) -> bool:
         return isinstance(self.port, TcpPort)
@@ -342,14 +385,28 @@ class DeskBuddy:
     def _shows(self, now: float) -> None:
         while self.wanted:
             show, what = self.wanted.pop(0)
-            if what == "leave" and self.show is not None and hasattr(self.show, "leave"):
-                self.show.leave()
+            if what == "leave":
+                if self.walker is not None:
+                    self.walker.leave()
+            elif what == "gone":
+                self._end_walk(quiet=True)
             elif what == "stop":
                 self._end_show()
+            elif what == "visit":
+                self._end_walk(quiet=True)
+                self.walker, self.pose_sent, self.placed_sent = show, None, [None, None]
+                log.info("Desk mascot: Juniper is visiting")
             elif show is not None:
                 self._end_show()
+                if show.kind == "video" and self.walker is not None:  # a video takes both screens
+                    self._end_walk()
                 self.show, self.frame_at = show, None
+                if hasattr(show, "budget"):
+                    show.budget = max(2048, min(16384, getattr(self.port, "baud", 115200) // 60))
+                if getattr(show, "start_line", ""):
+                    self._send(show.start_line)
                 log.info("Desk mascot: showing a %s", show.kind)
+        self._walk(now)
         if self.show is None:
             return
         if self.frame_at is not None and now - self.frame_at < 1.5:
@@ -361,6 +418,8 @@ class DeskBuddy:
             f = None
         if f is None:
             return self._end_show()
+        if f is False:  # nothing new (a page that's sat still)
+            return
         head, data = f
         self.port.write(head.encode() + b"\n")
         for i in range(0, len(data), 4096):  # in pieces: each write has its own half-second
@@ -374,13 +433,97 @@ class DeskBuddy:
         show.stop()
         if linked and self.port is not None:
             try:
-                self._send("Ze")
+                self._send(getattr(show, "end_line", "Ze"))
             except OSError:
                 pass
         try:
             self.on_show_end(show)
         except Exception:
             log.exception("Desk mascot show end")
+
+    # -- Juniper and your cursor, drawn by the board itself --
+    def _walk(self, now: float) -> None:
+        w = self.walker
+        if w is None:
+            return
+        try:
+            alive = w.tick(now)
+            if alive:
+                key, pal, cells = w.sprite(now)
+                if key != self.pose_sent:
+                    self.port.write(f"Q{w.cols},{w.rows},{len(pal) + 1}\n".encode()
+                                    + b"\x00\x00" + b"".join(c.to_bytes(2, "big") for c in pal) + cells)
+                    self.pose_sent = key
+                places = w.placements()
+                if places != self.placed_sent and now - self.placed_at > 1 / 40:
+                    self.placed_at = now
+                    for s, (p, was) in enumerate(zip(places, self.placed_sent)):
+                        if p != was:
+                            self._send(f"O{s},{p[0]},{p[1]},{p[2]},{p[3]}" if p else f"O-{s}")
+                    self.placed_sent = places
+        except OSError:
+            raise
+        except Exception:
+            log.exception("Desk mascot: Juniper's walk")
+            alive = False
+        if not alive:
+            self._end_walk()
+
+    def _end_walk(self, quiet: bool = False) -> None:
+        w, self.walker = self.walker, None
+        if w is None:
+            return
+        if self.port is not None:
+            try:
+                self._send("O-")
+            except OSError:
+                pass
+        if not quiet:
+            try:
+                self.on_show_end(w)
+            except Exception:
+                log.exception("Desk mascot visit end")
+
+    def _send_cursor(self) -> None:
+        try:
+            c = self.cursor()
+        except Exception:
+            c = None
+        if c != self.cursor_sent:
+            self._send(f"H{c[0]},{c[1]},{c[2]}" if c else "H-")
+            self.cursor_sent = c
+
+    def _faster(self, port) -> None:
+        """Ask the board for a faster cable; it goes back to 115200 by itself if this end doesn't follow."""
+        if not hasattr(port, "set_baud"):
+            return
+        bad = self.slow.setdefault(port.name, set())
+        for baud in FAST:
+            if baud in bad or self._stop.is_set():
+                continue
+            try:
+                port.write(f"U{baud}\n".encode())
+                got = b""
+                for _ in range(8):
+                    self.pause(0.05)
+                    got += port.read()
+                    if b"u" in got:
+                        break
+                if b"u" not in got:
+                    log.info("Desk mascot: this sketch doesn't do faster cable speeds")
+                    return
+                self.pause(0.05)
+                if port.set_baud(baud) and self._hello(port, tries=6):
+                    log.info("Desk mascot: cable at %d baud", baud)
+                    return
+            except OSError:
+                pass
+            bad.add(baud)
+            log.info("Desk mascot: %d baud didn't work; trying slower", baud)
+            port.set_baud(115200)
+            self.pause(3.3)  # it goes back to 115200 three seconds after asking
+            if not self._hello(port, tries=8):
+                raise OSError("lost the board while trying a faster speed")
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="desk-mascot", daemon=True)
@@ -400,7 +543,8 @@ class DeskBuddy:
                 log.exception("Desk mascot link")
                 self._let_go()
                 self.wait_until = self.clock() + 30
-            self._stop.wait(0.004 if self.show is not None else 0.12 if self.port else 1.0)
+            busy = self.show is not None or self.walker is not None or self.cursor_sent is not None
+            self._stop.wait(0.004 if busy else 0.03 if self.port else 1.0)
 
     # one pass: tests call this directly
     def step(self) -> None:
@@ -423,6 +567,7 @@ class DeskBuddy:
             self._send_state(now)
             for _ in range(min(4, len(self.outbox))):
                 self.port.write(self.outbox.popleft() + b"\n")
+            self._send_cursor()
             self._shows(now)
         except OSError as exc:
             log.info("Desk mascot link lost (%s)", exc)
@@ -448,7 +593,14 @@ class DeskBuddy:
                     log.info("Desk mascot: can't open %s yet (%s); close the Serial Monitor if it's open", name, exc)
                 continue  # in use (the IDE's Serial Monitor, say): try again later
             if self._hello(port):
+                try:
+                    self._faster(port)
+                except OSError as exc:
+                    log.info("Desk mascot: %s", exc)
+                    port.close()
+                    continue
                 self.port, self.held, self.held_at = port, "", -1e9
+                self.cursor_sent, self.pose_sent, self.placed_sent = None, None, [None, None]
                 self.activity, self.emotion = "idle", "neutral"
                 log.info("Desk mascot linked on %s", name)
                 while not self.events.empty():  # old news
@@ -459,10 +611,10 @@ class DeskBuddy:
             self.quiet[name] = now + 60  # another sketch on it: leave it alone for a minute
             log.info("%s didn't answer as the desk mascot; leaving it alone for now", name)
 
-    def _hello(self, port) -> bool:
+    def _hello(self, port, tries: int = 24) -> bool:
         """Ask who it is for up to 6 s (opening the port may restart the board)."""
         got = b""
-        for i in range(24):
+        for i in range(tries):
             if self._stop.is_set():
                 return False
             if i % 2 == 0:
@@ -627,6 +779,7 @@ class DeskBuddy:
 
     def _let_go(self, goodbye: bool = False) -> None:
         self._end_show(linked=False)
+        self._end_walk()
         port, self.port = self.port, None
         if port is None:
             return
