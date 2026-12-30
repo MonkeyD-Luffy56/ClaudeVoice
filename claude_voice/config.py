@@ -143,3 +143,6 @@ PROMPT_FILE = ROOT / "claude_voice" / "system_prompt.md"
 # Phone app (iOS/Android web app served from this PC; see remote.py)
 REMOTE = _env("REMOTE", "1") == "1"
 REMOTE_PORT = int(_env("REMOTE_PORT", "8765"))
+
+# The desk mascot (Arduino UNO R4 WiFi with two round eye screens) by USB; see deskbuddy.py
+DESK_MASCOT = _env("DESK_MASCOT", "1") == "1"

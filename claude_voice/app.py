@@ -2635,6 +2635,8 @@ def main() -> int:
         events.put((kind, data))
 
     def quit_app() -> None:
+        if b := holder.get("buddy"):
+            b.stop()  # the desk mascot's eyes stop following her at once
         a = holder.get("a")
         if a:
             a.stop()
@@ -3240,6 +3242,12 @@ def main() -> int:
         "window": lambda *a: window(*a)})
     if phone:
         phone.start()
+    if config.DESK_MASCOT:
+        from .deskbuddy import DeskBuddy
+
+        holder["buddy"] = DeskBuddy(lambda: {"astate": mascot.astate, "activity": mascot.activity,
+                                             "loud": mascot.loudness() if mascot.astate == "speaking" else None})
+        holder["buddy"].start()
     screen = ScreenWatcher(own_rects=lambda: [*mascot.own_rects, *(mascot.panels.rects() if mascot.panels else [])],
                            activity_log=config.ACTIVITY_LOG if config.LOG_ACTIVITY else None)
     mascot.screen = screen
@@ -3314,6 +3322,8 @@ def main() -> int:
                     if kind == "error":
                         hub.error = data
                     mascot.on_event(kind, data)
+                    if b := holder.get("buddy"):
+                        b.on_event(kind, data)
         except queue.Empty:
             pass
         if mascot.panels:
