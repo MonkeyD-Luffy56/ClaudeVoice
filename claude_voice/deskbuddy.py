@@ -507,9 +507,9 @@ class DeskBuddy:
                 for _ in range(8):
                     self.pause(0.05)
                     got += port.read()
-                    if b"u" in got:
+                    if re.search(rb"(?m)^u\r?$", got):  # its own line: "yes, switching"
                         break
-                if b"u" not in got:
+                if not re.search(rb"(?m)^u\r?$", got):
                     log.info("Desk mascot: this sketch doesn't do faster cable speeds")
                     return
                 self.pause(0.05)
@@ -643,8 +643,10 @@ class DeskBuddy:
             elif m := re.match(rb"fps: ([\d.]+)", line.strip()):
                 first = self.fps is None
                 self.fps = float(m.group(1))
-                if first:
-                    log.info("Desk mascot draws at %.1f fps", self.fps)
+                now = time.monotonic()
+                if first or now - getattr(self, "fps_logged", 0.0) > 20:  # now and then, with where the time goes
+                    self.fps_logged = now
+                    log.info("Desk mascot draws at %s", line.strip()[5:].decode("latin-1", "replace"))
 
     # -- the phone page's chat, through the board --
     @property

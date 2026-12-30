@@ -5,6 +5,11 @@ state before the work of 20 December 2026 and `before-person` the one before the
 `before-autonomy` is the one before her own projects. She can propose changes to a few files of the app, which the
 user applies; she can't change her permissions or this file.
 
+## Desk mascot: eyes at ~34 fps, faster cable checks
+
+- The board's eyes went from 7.5 to about 34 fps (sketch changes in the DeskMascot repo). The board's frame-rate report now says where the time goes, and ClaudeVoice logs it every 20 s.
+- The faster-cable handshake now needs the board's own "u" reply line (a stray letter in another message could pass before). It runs at 2,000,000 baud on this cable.
+
 ## Desk mascot as a little display: your cursor, web pages, Juniper walking on it (deskdisplay.py, deskbrowser.py)
 
 - tools/desk-display/install.ps1 adds a 480x240 virtual monitor (the signed Virtual Display Driver, release 25.7.23; uninstall.ps1 removes it): the desk mascot's two screens beside your screen. Your cursor goes onto it and the board draws it over its eyes. Windows that land there are moved back to your main screen.
