@@ -5,6 +5,13 @@ state before the work of 20 December 2026 and `before-person` the one before the
 `before-autonomy` is the one before her own projects. She can propose changes to a few files of the app, which the
 user applies; she can't change her permissions or this file.
 
+## Desk mascot: videos, Juniper visiting its screens, eyes that hear you (deskshow.py, deskbuddy.py)
+
+- "Play *name* on the desk mascot" (or ask her) plays a video file from your folders on its two round screens; sound plays on the PC; "stop the video" ends it. Frames go one at a time over USB (120x120, 16-bit) or Wi-Fi (80x80, 8-bit), and the board says when each is drawn, so nothing piles up; frames are skipped to keep time with the sound. Local files only.
+- Now and then (or "go to the desk mascot") Juniper walks off the side of the PC screen and appears on the robot: in on one eye, across the gap to the other, a wave, and back onto the PC screen at the side she left. She keeps talking and her moods show; "come back" brings her back early. Not while it's playing a video or unlinked.
+- While you talk to her, its eyes widen with how loud you are (only a 1-9 level is sent, never sound).
+- New desk action for her: video / stop / visit / back.
+
 ## Desk mascot: chat with Claude, Wi-Fi, more expressive eyes (deskbuddy.py)
 - Fix: the board's port wasn't found on PCs where its serial port is USB interface MI_01 (it looked only at MI_00), so it never linked and no code showed. Now all its interfaces are looked at, and the log says once when no board is found or its port can't be opened.
 - Wi-Fi link: a board that goes quiet for 20 s (it reports its fps every 2 s) is let go and looked for again, so its switching between Wi-Fi and Bluetooth by itself is followed.

@@ -83,6 +83,8 @@ class LocalCommands:
         self.contacts_file = contacts_file
         self.cc = country_code
         self.mascot = mascot
+        self.desk = None  # her desk mascot actions (app.desk_action), set by the app when it's linked
+        self.desk_busy = lambda: ""
         self.rules: list[tuple[re.Pattern, Callable[[re.Match], str | None]]] = [
             (r"^(?:what(?:'s| is) )?(?:the )?time(?: is it)?(?: (?:now|right now))?$|^what time is it", self._time),
             (r"^(?:what(?:'s| is) )?(?:the |today'?s )?(?:date|day)(?: today| is it| is today)?$|^what day is (?:it|today)", self._date),
@@ -102,6 +104,11 @@ class LocalCommands:
              r"(?: by (?P<n>\d+))?$", self._volume_step),
             (r"^(?:set|change|turn|put|make) (?:the )?volume (?:to |at )?(?P<n>\d+|[a-z]+(?:[ -][a-z]+)?)(?: ?percent| ?%)?$|^volume (?:at |to )?(?P<n2>\d+|[a-z]+(?:[ -][a-z]+)?)(?: ?percent| ?%)?$", self._volume_set),
             (r"^(?:un)?mute(?: (?:the )?(?:sound|volume|audio|pc|computer|it))?$", lambda m: self._keys("volumemute", "")),
+            (r"^(?:go|hop|jump|move|walk)(?: over| across)? (?:in)?to (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?|two screens)$"
+             r"|^visit (?:the |my )?(?:desk ?mascot|desk ?buddy|robot)$", lambda m: self._mascot("desk", "Off I go!")),
+            (r"^play (?P<q>.+?) on (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?|two screens)$", self._desk_video),
+            (r"^stop (?:the )?(?:video|it|playing)(?: on (?:the |my )?(?:desk ?mascot|desk ?buddy|robot|little screens?))?$",
+             self._desk_stop),
             (r"^(?:pause|stop|resume|play)(?: (?:the )?(?:music|song|video|it|this|playback))?$",
              lambda m: self._keys("playpause", "")),
             (r"^(?:next|skip)(?: (?:the )?(?:song|track|video|this|one))?$|^skip (?:this )?(?:song|track)$",
@@ -366,6 +373,23 @@ class LocalCommands:
         # Drafts only: the message is typed into the chat and you press send yourself.
         os.startfile(f"whatsapp://send?phone={number}&text={quote(romanize(msg))}")
         return f"Typed it in your chat with {name.title()}. Check it and hit send when you're happy."
+
+    def _desk_video(self, m) -> str | None:
+        """A video file on the desk mascot's screens, found by name in Videos, Downloads, Desktop and the rest."""
+        if self.desk is None:
+            return None
+        from .deskshow import VIDEO_TYPES
+
+        q = m.group("q").strip()
+        found = [p for p in _search_files(q, limit=20) if p.suffix.lower() in VIDEO_TYPES]
+        if not found:
+            return f"I couldn't find a video called {q}."
+        return self.desk({"type": "desk", "op": "video", "path": str(found[0])})
+
+    def _desk_stop(self, m) -> str | None:
+        if self.desk is None or self.desk_busy() != "video":
+            return None  # not the desk's: the ordinary media keys
+        return self.desk({"type": "desk", "op": "stop"})
 
     def _mascot(self, trick: str, say: str) -> str:
         self.mascot(trick)

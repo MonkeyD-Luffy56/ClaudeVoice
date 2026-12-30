@@ -9,6 +9,10 @@ it on here, and Claude answers as Juniper (the same as the phone app's chat, on 
 send the 6-digit code shown on the board's eyes (desk_code.txt), five wrong codes lock it for ten minutes, and
 anything she'd ask a yes for gets a no from there.
 
+Its screens can also show a video (sound on the PC) or Juniper herself, hopping off the PC screen to walk across
+its two eyes (deskshow.py): frames go over the same cable or Wi-Fi, one at a time as the board draws them. And
+while you talk, its eyes widen with your voice (only the loudness is sent, never sound).
+
 With Wi-Fi set in its sketch the board takes the same lines on TCP port 8766 instead: it's looked for among the
 devices on this PC's mobile hotspot (192.168.137.x) and at CLAUDE_VOICE_DESK_MASCOT_HOST.
 
@@ -276,7 +280,8 @@ class DeskBuddy:
     loudness of her voice (0-1 or None); on_event gets the assistant's events. Everything runs on its own thread."""
 
     def __init__(self, state, open_port=open_any, ports=find_all, is_building=building, clock=time.monotonic,
-                 pause=time.sleep, get_assistant=lambda: None, code_file: Path | None = None) -> None:
+                 pause=time.sleep, get_assistant=lambda: None, code_file: Path | None = None,
+                 on_show_end=lambda show: None) -> None:
         self.state, self.open_port, self.ports, self.is_building = state, open_port, ports, is_building
         self.clock, self.pause, self.get_assistant = clock, pause, get_assistant
         self.code_file = code_file
@@ -284,6 +289,11 @@ class DeskBuddy:
         self.ask_code, self.ask_text, self.asking = "", b"", False
         self.tries, self.locked_until = 0, 0.0
         self.look_x, self.moved_at, self.look_at = None, -1e9, -1e9
+        self.show = None  # a video or Juniper's visit on its screens (deskshow.Show)
+        self.wanted: list = []  # shows asked for from other threads, started by this one
+        self.frame_at: float | None = None  # when the last frame went (None: the board has said it's drawn)
+        self.on_show_end = on_show_end
+        self.you_on, self.you_at = False, -1e9
         self.events: queue.Queue = queue.Queue()
         self.port = None
         self.fps: float | None = None  # the board's frame rate, as it reports it
@@ -305,6 +315,73 @@ class DeskBuddy:
         if kind in ("speaking", "mood", "speech_done"):
             self.events.put((kind, data))
 
+    # -- shows on its screens (called from any thread) --
+    @property
+    def busy(self) -> str:
+        return self.show.kind if self.show is not None else (self.wanted[-1][0].kind if self.wanted else "")
+
+    def play(self, show) -> str:
+        """Put a show on its screens: "" if it's on, or why not."""
+        if not self.linked:
+            show.stop()
+            return "the desk mascot isn't linked (plug it in, or turn on Wi-Fi in its sketch)"
+        self.wanted.append((show, None))
+        return ""
+
+    def stop_show(self) -> None:
+        self.wanted.append((None, "stop"))
+
+    def leave(self) -> None:
+        """Juniper heads back from its screens."""
+        self.wanted.append((None, "leave"))
+
+    @property
+    def small(self) -> bool:
+        return isinstance(self.port, TcpPort)
+
+    def _shows(self, now: float) -> None:
+        while self.wanted:
+            show, what = self.wanted.pop(0)
+            if what == "leave" and self.show is not None and hasattr(self.show, "leave"):
+                self.show.leave()
+            elif what == "stop":
+                self._end_show()
+            elif show is not None:
+                self._end_show()
+                self.show, self.frame_at = show, None
+                log.info("Desk mascot: showing a %s", show.kind)
+        if self.show is None:
+            return
+        if self.frame_at is not None and now - self.frame_at < 1.5:
+            return  # the board is still drawing the last one
+        try:
+            f = self.show.next_frame(now)
+        except Exception:
+            log.exception("Desk mascot show failed")
+            f = None
+        if f is None:
+            return self._end_show()
+        head, data = f
+        self.port.write(head.encode() + b"\n")
+        for i in range(0, len(data), 4096):  # in pieces: each write has its own half-second
+            self.port.write(data[i:i + 4096])
+        self.frame_at = now
+
+    def _end_show(self, linked: bool = True) -> None:
+        show, self.show = self.show, None
+        if show is None:
+            return
+        show.stop()
+        if linked and self.port is not None:
+            try:
+                self._send("Ze")
+            except OSError:
+                pass
+        try:
+            self.on_show_end(show)
+        except Exception:
+            log.exception("Desk mascot show end")
+
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="desk-mascot", daemon=True)
         self.thread.start()
@@ -323,7 +400,7 @@ class DeskBuddy:
                 log.exception("Desk mascot link")
                 self._let_go()
                 self.wait_until = self.clock() + 30
-            self._stop.wait(0.12 if self.port else 1.0)
+            self._stop.wait(0.004 if self.show is not None else 0.12 if self.port else 1.0)
 
     # one pass: tests call this directly
     def step(self) -> None:
@@ -346,6 +423,7 @@ class DeskBuddy:
             self._send_state(now)
             for _ in range(min(4, len(self.outbox))):
                 self.port.write(self.outbox.popleft() + b"\n")
+            self._shows(now)
         except OSError as exc:
             log.info("Desk mascot link lost (%s)", exc)
             self._let_go()
@@ -406,7 +484,9 @@ class DeskBuddy:
         *lines, self.inbox = self.inbox.split(b"\n")
         for line in lines:
             line = line.rstrip(b"\r")
-            if line.startswith(b"P"):
+            if line in (b"z", b"z!"):  # a frame drawn (or refused)
+                self.frame_at = None
+            elif line.startswith(b"P"):
                 self._phone(line[1:])
             elif m := re.match(rb"fps: ([\d.]+)", line.strip()):
                 first = self.fps is None
@@ -517,6 +597,13 @@ class DeskBuddy:
             if now - self.moved_at < 1.5 and now - self.look_at > 0.3:
                 self._send(f"L{max(-10, min(10, round((x - 0.5) * 20)))},0")
                 self.look_at = now
+        you = s.get("you")  # how loud you are while you're talking to her (None: you aren't)
+        if you is not None and now - self.you_at > 0.15:
+            self._send(f"V{max(1, min(9, round(you * 9)))}")
+            self.you_on, self.you_at = True, now
+        elif you is None and self.you_on:
+            self._send("V0")
+            self.you_on = False
         astate = s.get("astate")
         if astate == "thinking":
             want = "t"
@@ -539,6 +626,7 @@ class DeskBuddy:
                 self.level_at = now
 
     def _let_go(self, goodbye: bool = False) -> None:
+        self._end_show(linked=False)
         port, self.port = self.port, None
         if port is None:
             return

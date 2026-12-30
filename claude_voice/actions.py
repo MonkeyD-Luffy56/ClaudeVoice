@@ -290,7 +290,7 @@ class Actions:
             return self.research(str(a.get("topic", "")))
         if kind == "own_project":
             return self.own_project(str(a.get("name") or ""))
-        if kind in ("app", "perch"):
+        if kind in ("app", "perch", "desk"):
             return self.ui(a)
         if kind == "work":
             return self.work(str(a.get("task", "")), str(a.get("folder") or ""), str(a.get("name") or ""))

@@ -363,6 +363,9 @@ class HerPointer:
 
 
 class Mascot:
+    at_desk = False  # (defaults, also for tests that make one without __init__)
+    desk = None
+
     def __init__(self, root: tk.Tk, scale: int, actions: dict, screen=None) -> None:
         self.root = root
         self.S = scale
@@ -626,6 +629,8 @@ class Mascot:
         self.seen_mood = 0.0
         self.hidden = False
         self.housed = False  # inside the JuniperAI window (hub.py) instead of on the desktop
+        self.desk = None  # the desk mascot link (deskbuddy.DeskBuddy), if it's on
+        self.at_desk = False  # visiting the desk mascot's screens: not on the desktop meanwhile
         self.house_said: tuple[str, float | None] = ("", 0.0)  # what she's saying there, and until when
         self.house_spot = ""  # the piece of furniture she's at, in the app's room
         self._frame = None
@@ -703,6 +708,8 @@ class Mascot:
             self.say(data, 45)
         elif kind == "trick":
             self.trick(data)
+        elif kind == "desk_back":
+            self.back_from_desk(int(data or -1))
         elif kind == "error":
             self.astate = "idle"
             self.say("⚠ " + data, 10)
@@ -762,8 +769,55 @@ class Mascot:
             return True
         return False
 
+    # -- visiting the desk mascot ------------------------------------------------------
+    def go_desk(self) -> bool:
+        """Hop off the PC screen onto the desk mascot's two screens (she walks across its eyes), if it's free."""
+        from .deskshow import VisitShow
+
+        if self.at_desk or self.housed or self.desk is None or not self.desk.linked or self.desk.busy:
+            return False
+        side = -1 if self.x < self.screen_wh[0] / 2 else 1
+        visit = VisitShow(state=lambda: {"astate": self.astate, "emotion": self.emotion}, side=side,
+                          small=self.desk.small)
+        if self.desk.play(visit):
+            return False
+        self.at_desk, self.desk_side = True, side
+        self.did["desk"] = time.monotonic()
+        self.root.withdraw()
+        self.bubble.withdraw()
+        self.bubble_shown = False
+        self.mode, self.vx, self.vy, self.platform, self.climb, self.skid_v = "ground", 0.0, 0.0, None, None, 0.0
+        self._set_activity("desk", 1e9)
+        log.info("Juniper hopped over to the desk mascot")
+        return True
+
+    def back_from_desk(self, side: int) -> None:
+        """Back from the desk mascot: she pops in at the side of the screen nearer where she left it."""
+        if not self.at_desk:
+            return
+        self.at_desk = False
+        lo, hi = self.wa[0] + self.half, self.wa[2] - self.half
+        self.x = lo if side < 0 else hi
+        self.y, self.mode, self.vx, self.vy = self.wa[3], "ground", 0.0, 0.0
+        self.placed = self.shown_key = None
+        if not self.hidden and not self.housed:
+            self.root.deiconify()
+        self._set_activity("idle", 1.5)
+        self._hop(5)
+
     def trick(self, name: str) -> None:
         now = time.monotonic()
+        if self.at_desk:  # whatever it is, first she comes back from the desk mascot
+            if name in ("come", "desk_back") and self.desk is not None:
+                self.desk.leave()
+            return
+        if name == "desk_back":
+            return  # she's already here
+        if name == "desk":
+            if not self.go_desk():
+                self.say("The desk mascot isn't free right now." if self.desk is not None and self.desk.linked
+                         else "I can't see the desk mascot: is it plugged in?", 4)
+            return
         if name in ("dance", "sleep") and (self.get_down() or self.mode == "air"):
             self.after_land = name  # once she's down
             self.last_event = now
@@ -786,6 +840,8 @@ class Mascot:
         self.last_event = now
 
     def say(self, text: str, seconds: float | None) -> None:
+        if self.at_desk:  # she's on the desk mascot's screens; her voice still plays
+            return
         if self.housed:  # the app shows it beside her
             self.house_said = (text, None if seconds is None else time.monotonic() + seconds)
             return
@@ -880,7 +936,7 @@ class Mascot:
         jumps, changes of pose, expressions and talking get them all."""
         if self.housed:
             return _MOVE if self.astate != "idle" or self.activity != "idle" or now < self.lively_until else 20
-        if self.hidden:
+        if self.hidden or self.at_desk:
             return _AWAY
         if self.rig is None:
             return _MOVE
@@ -946,7 +1002,9 @@ class Mascot:
             self.drag_v = tuple(keep * v + (1 - keep) * (a - b) / self.k
                                 for v, a, b in zip(self.drag_v, (self.x, self.y), self.held_at))
             self.held_at = (self.x, self.y)
-        if self.housed:  # in the app: no walking about, but her moods, poses and talking go on
+        if self.at_desk:  # on the desk mascot's screens: nothing moves here until she's back
+            pass
+        elif self.housed:  # in the app: no walking about, but her moods, poses and talking go on
             if now > self.act_until and self.activity != "idle":
                 self._set_activity("idle", 1e9)  # done there: she stays standing beside it
         else:
@@ -1228,7 +1286,7 @@ class Mascot:
                 self.root.withdraw()
                 self.bubble.withdraw()
                 self.bubble_shown = False
-            elif not self.housed:
+            elif not self.housed and not self.at_desk:
                 self.root.deiconify()
                 self.placed = None
 
@@ -1375,6 +1433,9 @@ class Mascot:
                         hwnd, self.climb_hwnd = self.climb_hwnd, None
                         if not self._start_climb("window", hwnd) and not self._jump_to(hwnd):
                             self._set_activity("idle", 2)
+                    elif nxt == "desk":
+                        if not self.go_desk():
+                            self._set_activity("idle", 2)
                     elif nxt == "edgepeek":
                         self.facing = -1 if self.x - lo < hi - self.x else 1
                         self._set_activity("edgepeek", 3)
@@ -1469,6 +1530,9 @@ class Mascot:
             options["down"] = 1.2
         if self.platform is None and not self.in_room and not self.theater and self.lift < 0.5:
             options["climb"] = 0.5 * energy  # up the side of the screen
+            if self.desk is not None and self.desk.linked and not self.desk.busy \
+                    and now - self.did.get("desk", -1e9) > 600:
+                options["desk"] = 0.35 * energy  # off the side of the screen and into the desk mascot
             r = window_rect(self.last_fg) if fg_ok and self.last_fg != self.platform else None
             if r and r[3] >= self.wa[3] - 30 * self.sf:  # a window that comes down to the taskbar: up its side
                 options["wclimb"] = 1.0 * energy
@@ -1495,6 +1559,9 @@ class Mascot:
                 choice = "walk"
             elif self._jump_to(self.last_fg):
                 return
+        if choice == "desk":  # walk to the nearer side and hop off it
+            self.target_x, self.after_walk, self.trip_at = (lo if self.x - lo < hi - self.x else hi), "desk", 0.0
+            choice = "walk"
         if choice == "climb":  # walk to the nearer side first
             self.target_x, self.after_walk, self.trip_at = (lo if self.x - lo < hi - self.x else hi), "climb", 0.0
             choice = "walk"
@@ -2429,7 +2496,7 @@ class Mascot:
 
     def _show_rig(self) -> None:
         """Draw the critter and move its window, both at once."""
-        if self.hidden or self.housed:
+        if self.hidden or self.housed or self.at_desk:
             return
         x, y = self.x - self.w / 2, self.y - FEET * self.S
         pos = (math.floor(x), math.floor(y))
@@ -2446,7 +2513,7 @@ class Mascot:
         if self.rig is not None:
             return self._show_rig()
         pos = (int(self.x - self.w / 2), int(self.y - FEET * self.S - self.top_pad))
-        if pos != self.placed and not self.hidden:
+        if pos != self.placed and not self.hidden and not self.at_desk:
             self.root.geometry(f"{self.w}x{self.h}+{pos[0]}+{pos[1]}")
             self.placed = pos
 
@@ -3185,8 +3252,53 @@ def main() -> int:
                     threading.Thread(target=b.reset, daemon=True).start()
         mascot.say(f"{config.MODELS.get(config.MODEL, config.MODEL)}, {config.EFFORT or 'default'} effort, from my next message.", 3)
 
+    def desk_action(act: dict) -> str:
+        """The desk mascot: play a video on its screens, stop it, hop over there or come back."""
+        buddy = holder.get("buddy")
+        if buddy is None:
+            return "the desk mascot link is off (CLAUDE_VOICE_DESK_MASCOT=0)"
+        if not buddy.linked:
+            return "the desk mascot isn't linked: it needs to be plugged in by USB (or on Wi-Fi) with its new sketch"
+        op = str(act.get("op") or "").lower()
+        if op == "video":
+            return desk_video(str(act.get("path") or ""), bool(act.get("sound", True)))
+        if op == "stop":
+            if buddy.busy == "video":
+                buddy.stop_show()
+                return "stopped the video on the desk mascot"
+            return "nothing was playing on the desk mascot"
+        if op == "visit":
+            emit("trick", "desk")
+            return "hopping over to the desk mascot (you walk across its two screens, then come back)"
+        if op == "back":
+            emit("trick", "desk_back")
+            return "coming back from the desk mascot" if mascot.at_desk else "you're not at the desk mascot"
+        return f"unknown desk op {op!r}: video, stop, visit or back"
+
+    def desk_video(path: str, sound: bool = True) -> str:
+        from pathlib import Path
+
+        from .deskshow import VIDEO_TYPES, VideoShow
+
+        buddy = holder.get("buddy")
+        p = Path(os.path.expandvars(os.path.expanduser(path.strip().strip('"'))))
+        if not p.is_file():
+            return f"no such video file: {path}"
+        if p.suffix.lower() not in VIDEO_TYPES:
+            return f"{p.name} isn't a video this can play ({', '.join(sorted(VIDEO_TYPES))})"
+        if mascot.at_desk:
+            return "you're on the desk mascot's screens right now; come back first"
+        try:
+            show = VideoShow(p, small=buddy.small, sound=sound)
+        except Exception as exc:
+            return f"couldn't open {p.name}: {exc}"
+        why = buddy.play(show)
+        return why or f"playing {p.name} on the desk mascot's screens" + (" (sound on the PC)" if sound else "")
+
     def ui_action(act: dict) -> str:
-        """Her "app" and "perch" actions (from a worker thread): the window opens on the main thread."""
+        """Her "app", "perch" and "desk" actions (from a worker thread): the window opens on the main thread."""
+        if act.get("type") == "desk":
+            return desk_action(act)
         if act.get("type") == "app":
             if not config.setting("let_open_app", True):
                 return "not opened: the user turned that off in the settings"
@@ -3245,10 +3357,20 @@ def main() -> int:
     if config.DESK_MASCOT:
         from .deskbuddy import DeskBuddy
 
-        holder["buddy"] = DeskBuddy(lambda: {"astate": mascot.astate, "activity": mascot.activity,
-                                             "loud": mascot.loudness() if mascot.astate == "speaking" else None,
-                                             "x": mascot.x / max(1, mascot.screen_wh[0])},
-                                    get_assistant=lambda: holder.get("a"))
+        def desk_state() -> dict:
+            a = holder.get("a")
+            listener = getattr(a, "listener", None)
+            return {"astate": mascot.astate, "activity": mascot.activity,
+                    "loud": mascot.loudness() if mascot.astate == "speaking" else None,
+                    "x": None if mascot.at_desk else mascot.x / max(1, mascot.screen_wh[0]),
+                    "you": getattr(listener, "you", None)}
+
+        def desk_show_end(show) -> None:
+            if show.kind == "visit":
+                emit("desk_back", str(show.exit_side))
+
+        holder["buddy"] = mascot.desk = DeskBuddy(desk_state, get_assistant=lambda: holder.get("a"),
+                                                  on_show_end=desk_show_end)
         holder["buddy"].start()
     screen = ScreenWatcher(own_rects=lambda: [*mascot.own_rects, *(mascot.panels.rects() if mascot.panels else [])],
                            activity_log=config.ACTIVITY_LOG if config.LOG_ACTIVITY else None)
@@ -3311,6 +3433,9 @@ def main() -> int:
                     holder["a"].session.ready()
                     holder["a"].ask_ui = chat_ask
                     holder["a"].actions.ui = ui_action
+                    if holder.get("buddy") is not None:  # "play X on the desk mascot" and the rest, without Claude
+                        holder["a"].local.desk = desk_action
+                        holder["a"].local.desk_busy = lambda: holder["buddy"].busy
                     holder["a"].actions.pointer = lambda x, y: emit("pointer", f"{x},{y}")
                     mascot.gestures = holder["a"].gestures
                     holder["a"].gestures.on_wave = lambda: emit("wave")

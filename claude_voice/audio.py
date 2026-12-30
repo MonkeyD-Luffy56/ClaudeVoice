@@ -43,6 +43,7 @@ class Listener:
         self._reset = threading.Event()
         self._noise = min_level / 2
         self._stream = None
+        self.you: float | None = None  # how loud you are, 0-1, while you're talking (None otherwise): for the desk mascot
 
     @property
     def device_name(self) -> str:
@@ -64,6 +65,7 @@ class Listener:
     def mute(self) -> None:
         """Stop hearing (while the assistant itself is talking)."""
         self._muted.set()
+        self.you = None
 
     def unmute(self) -> None:
         self._drain(self._frames)
@@ -109,10 +111,12 @@ class Listener:
                     speaking, buf, quiet = True, list(pre), 0
                 continue
             buf.append(frame)
+            self.you = min(1.0, rms / (gate * 8))
             quiet = quiet + 1 if rms < gate * 0.7 else 0
             if quiet >= _END_FRAMES or len(buf) >= _MAX_FRAMES:
                 audio = np.concatenate(buf)
                 speaking, loud, buf = False, 0, []
+                self.you = None
                 pre.clear()
                 if len(audio) >= _MIN_SAMPLES:
                     self.utterances.put(audio)
