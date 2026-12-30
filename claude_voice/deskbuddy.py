@@ -186,16 +186,20 @@ class TcpPort:
         self.name = "tcp:" + host
         self.s = socket.create_connection((host, TCP_PORT), timeout=1.0)
         self.s.settimeout(0.5)
+        self.heard = time.monotonic()
 
     def write(self, data: bytes) -> None:
         self.s.sendall(data)
 
     def read(self) -> bytes:
         if not select.select([self.s], [], [], 0)[0]:
+            if time.monotonic() - self.heard > 20:  # it says its fps every 2 s: gone (off Wi-Fi, or restarted)
+                raise OSError("the board went quiet")
             return b""
         data = self.s.recv(1024)
         if not data:
             raise OSError("the board closed the connection")
+        self.heard = time.monotonic()
         return data
 
     def close(self) -> None:

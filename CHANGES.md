@@ -7,6 +7,7 @@ user applies; she can't change her permissions or this file.
 
 ## Desk mascot: chat with Claude, Wi-Fi, more expressive eyes (deskbuddy.py)
 - Fix: the board's port wasn't found on PCs where its serial port is USB interface MI_01 (it looked only at MI_00), so it never linked and no code showed. Now all its interfaces are looked at, and the log says once when no board is found or its port can't be opened.
+- Wi-Fi link: a board that goes quiet for 20 s (it reports its fps every 2 s) is let go and looked for again, so its switching between Wi-Fi and Bluetooth by itself is followed.
 - The page's Reset button sends G1: a new chat code is made (at most one every 30 s) and shown on the eyes.
 - The DeskMascot phone page's chat now goes to Claude (as Juniper) instead of Gemini: the page sends the text to the board over Bluetooth, the board passes it on by USB, and ClaudeVoice answers through the same ask_remote path as the phone app; replies go back to the page in pieces and are typed on the eyes. The page must send a 6-digit code shown on the eyes ("Show code"; kept in desk_code.txt, which git ignores; never logged); five wrong codes lock it for ten minutes; anything that would need a yes gets a no from the desk ("ask on the PC or in the phone app").
 - Wi-Fi: with Wi-Fi set in the sketch (arduino_secrets.h) the board takes the same lines on TCP port 8766; ClaudeVoice looks for it only among devices on this PC's Mobile Hotspot (192.168.137.x, from arp) and at CLAUDE_VOICE_DESK_MASCOT_HOST. No network scanning.

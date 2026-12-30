@@ -317,3 +317,31 @@ def test_reset_makes_a_new_code_but_not_too_often(tmp):
 
 def test_finds_the_board_on_either_usb_interface(tmp=None):
     assert set(db.USB_IDS) >= {"VID_2341&PID_1002&MI_00", "VID_2341&PID_1002&MI_01"}
+
+
+def test_wifi_link_notices_a_quiet_board(tmp=None):
+    import socket
+    import time as _t
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    real = db.TCP_PORT
+    db.TCP_PORT = srv.getsockname()[1]
+    try:
+        port = db.TcpPort("127.0.0.1")
+        conn, _ = srv.accept()
+        conn.sendall(b"fps: 24.0\n")
+        _t.sleep(0.05)
+        assert port.read() == b"fps: 24.0\n"
+        port.heard -= 21  # 21 s of silence
+        try:
+            port.read()
+            assert False, "should have noticed"
+        except OSError:
+            pass
+        port.close()
+        conn.close()
+    finally:
+        db.TCP_PORT = real
+        srv.close()
